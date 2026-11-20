@@ -4,6 +4,11 @@ name: Criar APK
 # ou com os arquivos já extraídos.
 # Se os segredos da chave existirem (DESKPAD_KEYSTORE_BASE64 etc.), gera a versão FINAL
 # assinada com a sua chave; senão, gera a versão de teste (debug), como antes.
+#
+# 1.32: o mesmo fluxo compila também o DeskPad Gamer Bridge (repositório público
+# lissandrosilva7098-lang/DeskPad-Gamer-Bridge) e publica os DOIS APKs na mesma release. Eles são compilados na mesma
+# execução (mesma chave), requisito da permissão de assinatura com.deskpad.permission.CONTROL_SESSION: só assim o Bridge
+# consegue encerrar a sessão do DeskPad. Instale sempre os dois da MESMA release.
 
 on:
   push:
@@ -12,6 +17,10 @@ on:
 
 permissions:
   contents: write
+
+env:
+  BRIDGE_REPO: lissandrosilva7098-lang/DeskPad-Gamer-Bridge
+  BRIDGE_REF: ccr-96cfcdba-chfzsq
 
 jobs:
   build:
@@ -83,16 +92,55 @@ jobs:
           cp "$f" DeskPad.apk
           ls -l DeskPad.apk
 
+      - name: Baixar o código do DeskPad Gamer Bridge
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BRIDGE_REPO }}
+          ref: ${{ env.BRIDGE_REF }}
+          path: bridge
+
+      - name: Compilar o Gamer Bridge (testes e APK, com a mesma chave)
+        env:
+          DESKPAD_KEYSTORE_PASSWORD: ${{ secrets.DESKPAD_KEYSTORE_PASSWORD }}
+          DESKPAD_KEY_ALIAS: ${{ secrets.DESKPAD_KEY_ALIAS }}
+          DESKPAD_KEY_PASSWORD: ${{ secrets.DESKPAD_KEY_PASSWORD }}
+        run: |
+          cd bridge
+          bver=$(grep -m1 -oE 'versionName *= *"[^"]+"' app/build.gradle.kts | sed -E 's/.*"([^"]+)"/\1/')
+          echo "BRIDGE_VER=${bver:-?}" >> "$GITHUB_ENV"
+          echo "BRIDGE_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          if [ "$VARIANT" = "release" ]; then task=:app:assembleRelease; else task=:app:assembleDebug; fi
+          ./gradlew --no-daemon --console=plain :core:test "$task"
+          f=$(ls app/build/outputs/apk/"$VARIANT"/*.apk | head -1)
+          case "$f" in *unsigned*) echo "::error::APK do Bridge saiu sem assinatura"; exit 1;; esac
+          cp "$f" ../DeskPad-Gamer-Bridge.apk
+
+      - name: Conferir que os dois APKs têm a mesma assinatura
+        run: |
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          a=$("$signer" verify --print-certs DeskPad.apk | grep -m1 'SHA-256' | sed 's/.*: //')
+          b=$("$signer" verify --print-certs DeskPad-Gamer-Bridge.apk | grep -m1 'SHA-256' | sed 's/.*: //')
+          echo "DeskPad: $a"
+          echo "Bridge:  $b"
+          if [ -z "$a" ] || [ "$a" != "$b" ]; then
+            echo "::error::Os dois APKs têm assinaturas diferentes: o Bridge não conseguiria encerrar o DeskPad"
+            exit 1
+          fi
+          echo "CERT=$a" >> "$GITHUB_ENV"
+
       - name: Guardar APK como artefato
         uses: actions/upload-artifact@v4
         with:
           name: DeskPad-apk
-          path: DeskPad.apk
+          path: |
+            DeskPad.apk
+            DeskPad-Gamer-Bridge.apk
 
       - name: Publicar link de download (Release "latest")
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "$VARIANT" = "release" ]; then t="versão final assinada"; else t="versão de teste (debug)"; fi
+          notes="Dois APKs prontos para instalar no Android ($t), compilados juntos com a mesma chave. Instale primeiro o DeskPad.apk e depois o DeskPad-Gamer-Bridge.apk (Bridge $BRIDGE_VER, código ${BRIDGE_SHA}). Sempre instale os dois da MESMA release: a permissão de encerramento só vale entre apps com a mesma assinatura. Se já houver versões anteriores instaladas com outra chave, desinstale-as antes (faça o backup do DeskPad). Certificado (SHA-256): $CERT"
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest DeskPad.apk --title "DeskPad (mais recente)" --notes "APK pronto para instalar no Android ($t)."
+          gh release create latest DeskPad.apk DeskPad-Gamer-Bridge.apk --target "$GITHUB_SHA" --title "DeskPad e Gamer Bridge (mais recentes)" --notes "$notes"
