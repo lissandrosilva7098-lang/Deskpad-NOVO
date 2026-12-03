@@ -129,9 +129,12 @@ jobs:
           echo "CERT=$a" >> "$GITHUB_ENV"
 
       - name: Guardar APK como artefato
+        # 1.35: com a cota de artefatos do GitHub cheia, o envio falha; a release (abaixo) continua sendo publicada
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: DeskPad-apk
+          retention-days: 3
           path: |
             DeskPad.apk
             DeskPad-Gamer-Bridge.apk
