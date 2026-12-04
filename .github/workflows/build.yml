@@ -56,24 +56,35 @@ jobs:
         with:
           gradle-version: 8.9
 
-      # 1.39: a versão de teste (debug) passa a usar sempre a mesma chave, guardada no cache do GitHub Actions.
-      # Assim cada versão nova instala por cima da anterior (e pela aba Atualizações do DeskPad), sem desinstalar.
-      # O cache some se ficar 7 dias sem nenhuma compilação; para uma chave permanente, use os segredos DESKPAD_KEYSTORE_*.
-      - name: Recuperar a chave de teste (sempre a mesma)
+      # 1.44: a chave da versão de teste. Até a 1.43 cada compilação saía com uma chave diferente (o Gradle trocava a chave
+      # guardada), e o Android não instalava por cima. Agora os dois APKs são assinados no fim com UMA chave fixa:
+      # - com o segredo DESKPAD_SIGN_SEED (qualquer frase longa que só você conhece), a chave é gerada a partir da frase e
+      #   sai sempre igual, para sempre;
+      # - sem ele, a chave fica guardada no cache do GitHub (mantido vivo pelo fluxo "Manter a chave"), como reserva.
+      - name: Recuperar a chave de teste guardada
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: deskpad-debug-keystore-v1
+          path: ~/deskpad-sign/test.p12
+          key: deskpad-test-key-v2
 
-      - name: Criar a chave de teste (só na primeira vez)
+      - name: Preparar a chave fixa da versão de teste
+        env:
+          SEED: ${{ secrets.DESKPAD_SIGN_SEED }}
         run: |
-          mkdir -p ~/.android
-          if [ -f ~/.android/debug.keystore ]; then
-            echo "Chave de teste recuperada do cache (a mesma das versões anteriores)."
+          python3 -c "import cryptography" 2>/dev/null || pip install --quiet cryptography
+          mkdir -p ~/deskpad-sign
+          if [ -n "$SEED" ]; then
+            python3 .github/deskpad_key.py "$RUNNER_TEMP/deskpad-sign.p12"
+            echo "SIGN_KS=$RUNNER_TEMP/deskpad-sign.p12" >> "$GITHUB_ENV"
+            echo "Chave gerada a partir do segredo DESKPAD_SIGN_SEED (sempre a mesma)."
           else
-            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-            echo "::warning::Chave de teste NOVA criada: quem tem uma versão anterior precisa desinstalar uma última vez."
+            if [ ! -f ~/deskpad-sign/test.p12 ]; then
+              SEED=$(python3 -c "import secrets; print(secrets.token_hex(32))") python3 .github/deskpad_key.py ~/deskpad-sign/test.p12
+              echo "::warning::Chave de teste NOVA criada (sem o segredo DESKPAD_SIGN_SEED): quem tem uma versão anterior precisa desinstalar uma última vez."
+            else
+              echo "Chave de teste recuperada do cache (a mesma das versões anteriores)."
+            fi
+            echo "SIGN_KS=$HOME/deskpad-sign/test.p12" >> "$GITHUB_ENV"
           fi
 
       - name: Preparar a chave de assinatura (se existir)
@@ -144,6 +155,16 @@ jobs:
           f=$(ls app/build/outputs/apk/"$VARIANT"/*.apk | head -1)
           case "$f" in *unsigned*) echo "::error::APK do Bridge saiu sem assinatura"; exit 1;; esac
           cp "$f" ../DeskPad-Gamer-Bridge.apk
+
+      - name: Assinar os dois APKs com a chave fixa
+        if: env.VARIANT == 'debug'
+        run: |
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for f in DeskPad.apk DeskPad-Gamer-Bridge.apk; do
+            "$signer" sign --ks "$SIGN_KS" --ks-type PKCS12 --ks-pass pass:android --ks-key-alias deskpad --key-pass pass:android --out "$f.signed" "$f"
+            mv "$f.signed" "$f"
+            rm -f "$f.idsig"
+          done
 
       - name: Conferir que os dois APKs têm a mesma assinatura
         run: |

@@ -1,0 +1,20 @@
+name: Manter a chave
+
+# 1.44: o GitHub apaga um cache que fica 7 dias sem uso. Este fluxo só abre o cache da chave de teste duas vezes por semana,
+# para ela continuar a mesma mesmo sem compilações novas. (Com o segredo DESKPAD_SIGN_SEED ele nem é necessário.)
+
+on:
+  schedule:
+    - cron: "17 5 * * 1,4"
+  workflow_dispatch:
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Abrir o cache da chave
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/deskpad-sign/test.p12
+          key: deskpad-test-key-v2
+      - run: ls -l ~/deskpad-sign/ 2>/dev/null || echo "Nenhuma chave guardada ainda"
