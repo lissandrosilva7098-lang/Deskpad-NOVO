@@ -104,6 +104,16 @@ jobs:
           grep -E "^e: |error:" build.log | head -20 | while read -r l; do echo "::error::$l"; done
           exit $code
 
+      # 1.43: testes automáticos do Nexus (o que ele entende de cada pedido); falhou um, a versão não sai
+      - name: Testes automáticos
+        run: |
+          cd "$PROJ"
+          gradle testDebugUnitTest --no-daemon --console=plain 2>&1 | tee test.log
+          code=${PIPESTATUS[0]}
+          grep -E "FAILED|Test.*>" test.log | head -30 | while read -r l; do echo "::error::$l"; done
+          grep -hoE 'tests="[0-9]+"[^>]*failures="[0-9]+"' app/build/test-results/testDebugUnitTest/*.xml 2>/dev/null | head -5
+          exit $code
+
       - name: Conferir o APK
         run: |
           f=$(ls "$PROJ"/app/build/outputs/apk/"$VARIANT"/*.apk | head -1)
