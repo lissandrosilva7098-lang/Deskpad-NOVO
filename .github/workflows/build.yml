@@ -56,6 +56,26 @@ jobs:
         with:
           gradle-version: 8.9
 
+      # 1.39: a versão de teste (debug) passa a usar sempre a mesma chave, guardada no cache do GitHub Actions.
+      # Assim cada versão nova instala por cima da anterior (e pela aba Atualizações do DeskPad), sem desinstalar.
+      # O cache some se ficar 7 dias sem nenhuma compilação; para uma chave permanente, use os segredos DESKPAD_KEYSTORE_*.
+      - name: Recuperar a chave de teste (sempre a mesma)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: deskpad-debug-keystore-v1
+
+      - name: Criar a chave de teste (só na primeira vez)
+        run: |
+          mkdir -p ~/.android
+          if [ -f ~/.android/debug.keystore ]; then
+            echo "Chave de teste recuperada do cache (a mesma das versões anteriores)."
+          else
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "::warning::Chave de teste NOVA criada: quem tem uma versão anterior precisa desinstalar uma última vez."
+          fi
+
       - name: Preparar a chave de assinatura (se existir)
         env:
           KEYSTORE_BASE64: ${{ secrets.DESKPAD_KEYSTORE_BASE64 }}
@@ -127,6 +147,10 @@ jobs:
             exit 1
           fi
           echo "CERT=$a" >> "$GITHUB_ENV"
+          # 1.39: versão do DeskPad, lida pela aba Atualizações do próprio app
+          g="$PROJ/app/build.gradle.kts"
+          echo "DP_VER=$(grep -m1 -oE 'versionName *= *"[^"]+"' "$g" | sed -E 's/.*"([^"]+)"/\1/')" >> "$GITHUB_ENV"
+          echo "DP_CODE=$(grep -m1 -oE 'versionCode *= *[0-9]+' "$g" | grep -oE '[0-9]+')" >> "$GITHUB_ENV"
 
       - name: Guardar APK como artefato
         # 1.35: com a cota de artefatos do GitHub cheia, o envio falha; a release (abaixo) continua sendo publicada
@@ -146,6 +170,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "$VARIANT" = "release" ]; then t="versão final assinada"; else t="versão de teste (debug)"; fi
-          notes="Dois APKs prontos para instalar no Android ($t), compilados juntos com a mesma chave. Instale primeiro o DeskPad.apk e depois o DeskPad-Gamer-Bridge.apk (Bridge $BRIDGE_VER, código ${BRIDGE_SHA}). Sempre instale os dois da MESMA release: a permissão de encerramento só vale entre apps com a mesma assinatura. Se já houver versões anteriores instaladas com outra chave, desinstale-as antes (faça o backup do DeskPad). Certificado (SHA-256): $CERT"
+          notes="DeskPad $DP_VER [deskpad-versao $DP_VER $DP_CODE]. Dois APKs prontos para instalar no Android ($t), compilados juntos com a mesma chave. Instale primeiro o DeskPad.apk e depois o DeskPad-Gamer-Bridge.apk (Bridge $BRIDGE_VER, código ${BRIDGE_SHA}). Sempre instale os dois da MESMA release: a permissão de encerramento só vale entre apps com a mesma assinatura. A partir da 1.39 a chave é sempre a mesma: dá para atualizar por cima, inclusive pelo próprio DeskPad (Configurações, Sobre, Atualizações). Se o Android recusar por causa de uma chave antiga, desinstale uma última vez (faça o backup do DeskPad antes). Certificado (SHA-256): $CERT"
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest DeskPad.apk DeskPad-Gamer-Bridge.apk --target "$GITHUB_SHA" --title "DeskPad e Gamer Bridge (mais recentes)" --notes "$notes"
