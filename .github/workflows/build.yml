@@ -125,6 +125,22 @@ jobs:
           grep -hoE 'tests="[0-9]+"[^>]*failures="[0-9]+"' app/build/test-results/testDebugUnitTest/*.xml 2>/dev/null | head -5
           exit $code
 
+      # 1.65: imagens da Biblioteca nos perfis visuais (1920x1080), para conferir com as referências sem o aparelho
+      - name: Imagens da Biblioteca
+        continue-on-error: true
+        run: |
+          cd "$PROJ"
+          gradle testDebugUnitTest -Pshots --no-daemon --console=plain 2>&1 | tail -40
+          ls -l app/build/shots || true
+
+      - name: Guardar as imagens da Biblioteca
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: biblioteca-imagens
+          retention-days: 2
+          path: ${{ env.PROJ }}/app/build/shots/
+
       - name: Conferir o APK
         run: |
           f=$(ls "$PROJ"/app/build/outputs/apk/"$VARIANT"/*.apk | head -1)
