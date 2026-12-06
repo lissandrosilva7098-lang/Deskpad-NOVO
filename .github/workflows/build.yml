@@ -132,6 +132,8 @@ jobs:
           cd "$PROJ"
           gradle testDebugUnitTest -Pshots --no-daemon --console=plain 2>&1 | tail -40
           ls -l app/build/shots || true
+          # as imagens também vão para o log (texto), para conferir mesmo sem baixar o artefato
+          for f in app/build/shots/*.jpg; do echo "SHOT-BEGIN $(basename "$f")"; base64 -w 3000 "$f"; echo "SHOT-END"; done
 
       - name: Guardar as imagens da Biblioteca
         continue-on-error: true
