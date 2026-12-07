@@ -12,7 +12,7 @@ name: Criar APK
 
 on:
   push:
-    branches: [main, master, atelier/deskpad-1.77-correcoes]
+    branches: [main, master, atelier/deskpad-1.77-correcoes, atelier/deskpad-1.78-log]
   workflow_dispatch:
 
 concurrency:
@@ -46,6 +46,10 @@ jobs:
           if [ -f deskpad-1.77.patch ]; then
             git apply --check --directory=DeskPad deskpad-1.77.patch
             git apply --directory=DeskPad deskpad-1.77.patch
+          fi
+          if [ -f deskpad-1.78-log.patch ]; then
+            git apply --check --directory=DeskPad deskpad-1.78-log.patch
+            git apply --directory=DeskPad deskpad-1.78-log.patch
           fi
           if [ -f DeskPad/settings.gradle.kts ]; then
             echo "PROJ=DeskPad" >> "$GITHUB_ENV"
@@ -143,6 +147,7 @@ jobs:
           ls -l DeskPad.apk
 
       - name: Baixar o código do DeskPad Gamer Bridge
+        if: github.ref != 'refs/heads/atelier/deskpad-1.78-log'
         uses: actions/checkout@v4
         with:
           repository: ${{ env.BRIDGE_REPO }}
@@ -150,6 +155,7 @@ jobs:
           path: bridge
 
       - name: Compilar o Gamer Bridge (testes e APK, com a mesma chave)
+        if: github.ref != 'refs/heads/atelier/deskpad-1.78-log'
         env:
           DESKPAD_KEYSTORE_PASSWORD: ${{ secrets.DESKPAD_KEYSTORE_PASSWORD }}
           DESKPAD_KEY_ALIAS: ${{ secrets.DESKPAD_KEY_ALIAS }}
@@ -165,11 +171,25 @@ jobs:
           case "$f" in *unsigned*) echo "::error::APK do Bridge saiu sem assinatura"; exit 1;; esac
           cp "$f" ../DeskPad-Gamer-Bridge.apk
 
-      - name: Assinar os dois APKs com a chave fixa
+      - name: Reusar o Gamer Bridge publicado e conferir o arquivo original
+        if: github.ref == 'refs/heads/atelier/deskpad-1.78-log'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=deskpad-v1.77-teste
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern DeskPad-Gamer-Bridge.apk
+          expected=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name=="DeskPad-Gamer-Bridge.apk") | .digest')
+          actual="sha256:$(sha256sum DeskPad-Gamer-Bridge.apk | cut -d' ' -f1)"
+          test "$expected" = "$actual"
+
+      - name: Assinar APKs novos com a chave fixa
         if: env.VARIANT == 'debug'
         run: |
           signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          for f in DeskPad.apk DeskPad-Gamer-Bridge.apk; do
+          apks=(DeskPad.apk)
+          if [ "$GITHUB_REF_NAME" != atelier/deskpad-1.78-log ]; then apks+=(DeskPad-Gamer-Bridge.apk); fi
+          for f in "${apks[@]}"; do
             "$signer" sign --ks "$SIGN_KS" --ks-type PKCS12 --ks-pass pass:android --ks-key-alias deskpad --key-pass pass:android --out "$f.signed" "$f"
             mv "$f.signed" "$f"
             rm -f "$f.idsig"
@@ -201,9 +221,10 @@ jobs:
           badging=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
           stable="$RUNNER_TEMP/deskpad-estavel"
           mkdir -p "$stable" deltas
-          # Esta versão é uma atualização da 1.76: não aceite uma chave nova por engano.
-          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern DeskPad.apk --dir "$stable"
-          asset_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest")
+          base_tag=latest
+          if [ "$GITHUB_REF_NAME" = atelier/deskpad-1.78-log ]; then base_tag=deskpad-v1.77-teste; fi
+          gh release download "$base_tag" --repo "$GITHUB_REPOSITORY" --pattern DeskPad.apk --dir "$stable"
+          asset_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$base_tag")
           base_digest=$(jq -r '.assets[] | select(.name=="DeskPad.apk") | .digest // empty' <<< "$asset_json")
           actual_digest=$(sha256sum "$stable/DeskPad.apk" | cut -d' ' -f1)
           if [ "$base_digest" != "sha256:$actual_digest" ]; then
@@ -253,3 +274,21 @@ jobs:
           shopt -s nullglob
           patches=(deltas/*.dpdelta)
           gh release create latest DeskPad.apk DeskPad-Gamer-Bridge.apk SHA256SUMS.txt "${patches[@]}" --target "$GITHUB_SHA" --title "DeskPad e Gamer Bridge (mais recentes)" --notes "$notes"
+
+      - name: Publicar prévia 1.78 sem tocar na versão estável
+        if: github.ref == 'refs/heads/atelier/deskpad-1.78-log'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$DP_VER" = 1.78
+          test "$DP_CODE" = 79
+          badging=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          info=$("$badging" dump badging DeskPad.apk)
+          grep -q "name='com.deskpad.app' versionCode='79' versionName='1.78'" <<< "$info"
+          shopt -s nullglob
+          patches=(deltas/*.dpdelta)
+          gh release create deskpad-v1.78-teste DeskPad.apk DeskPad-Gamer-Bridge.apk SHA256SUMS.txt "${patches[@]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "DeskPad 1.78 · Diagnóstico em TXT" \
+            --notes "DeskPad 1.78 [deskpad-versao 1.78 79]. Em Configurações → Diagnóstico, Salvar em Downloads (.txt) substitui Copiar. Salva o log local em UTF-8 e respeita o filtro no monitor. Este APK atualiza a prévia 1.77. O Gamer Bridge é exatamente o mesmo arquivo da 1.77: não precisa reinstalar. Mouse, backup, atualizador e outros recursos permanecem como estavam."
