@@ -128,10 +128,10 @@ index 0000000..5e029b8
 +    }
 +}
 diff --git a/app/src/main/java/com/deskpad/app/Backup.kt b/app/src/main/java/com/deskpad/app/Backup.kt
-index cd6dd16..17dc839 100644
+index cd6dd16..1e25396 100644
 --- a/app/src/main/java/com/deskpad/app/Backup.kt
 +++ b/app/src/main/java/com/deskpad/app/Backup.kt
-@@ -1,160 +1,320 @@
+@@ -1,160 +1,326 @@
  package com.deskpad.app
  
  import android.content.Context
@@ -322,7 +322,10 @@ index cd6dd16..17dc839 100644
 +            require(existing.size < MAX_ENTRIES &&
 +                existing.all { (name, file) -> file.length() <= (fileLimit("files/$name") ?: 0) } &&
 +                metadata.size + existing.sumOf { it.second.length() } <= MAX_TOTAL) { "As imagens excedem o tamanho do backup." }
-+            val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: return "Não foi possível criar o arquivo."
++            val out = if (uri.scheme == "file") {
++                File(requireNotNull(uri.path)).outputStream()
++            } else ctx.contentResolver.openOutputStream(uri, "wt")
++            out ?: return "Não foi possível criar o arquivo."
              ZipOutputStream(out.buffered()).use { z ->
                  z.putNextEntry(ZipEntry(JSON))
 -                z.write(root.toString().toByteArray(Charsets.UTF_8))
@@ -412,6 +415,7 @@ index cd6dd16..17dc839 100644
 +        val out = file.startWrite()
          try {
 -            var json: JSONObject? = null
+-            val input = ctx.contentResolver.openInputStream(uri) ?: return "Não foi possível abrir o arquivo."
 +            source.inputStream().use { it.copyTo(out) }
 +            file.finishWrite(out)
 +        } catch (e: Exception) {
@@ -428,7 +432,10 @@ index cd6dd16..17dc839 100644
 +            val dir = java.nio.file.Files.createTempDirectory(ctx.cacheDir.toPath(), "deskpad-restore-").toFile()
 +            stage = dir
 +            val found = LinkedHashMap<String, File>()
-             val input = ctx.contentResolver.openInputStream(uri) ?: return "Não foi possível abrir o arquivo."
++            val input = if (uri.scheme == "file") {
++                File(requireNotNull(uri.path)).inputStream()
++            } else ctx.contentResolver.openInputStream(uri)
++            input ?: return "Não foi possível abrir o arquivo."
 +            var remaining = MAX_TOTAL
              ZipInputStream(input.buffered()).use { z ->
                  while (true) {
@@ -1582,10 +1589,10 @@ index 0000000..2cb8240
 +}
 diff --git a/app/src/test/java/com/deskpad/app/BackupTest.kt b/app/src/test/java/com/deskpad/app/BackupTest.kt
 new file mode 100644
-index 0000000..4fd7454
+index 0000000..debd63d
 --- /dev/null
 +++ b/app/src/test/java/com/deskpad/app/BackupTest.kt
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,109 @@
 +package com.deskpad.app
 +
 +import android.content.Context
@@ -1642,7 +1649,8 @@ index 0000000..4fd7454
 +        desktop().edit().putInt("barColor", 77).putString("updToken", "hidden").commit()
 +        prefs("deskpad_steam").edit().putString("login", "hidden").commit()
 +        val backup = temp()
-+        assertNull(Backup.export(ctx, Uri.fromFile(backup)))
++        val exportError = Backup.export(ctx, Uri.fromFile(backup))
++        assertNull(exportError, exportError)
 +        ZipFile(backup).use { z ->
 +            val json = z.getInputStream(z.getEntry("deskpad-backup.json")).reader().use { it.readText() }
 +            assertFalse(json.contains("updToken"))
@@ -1653,7 +1661,8 @@ index 0000000..4fd7454
 +        for (p in listOf("deskpad_library", "deskpad_libart", "deskpad_playtime")) prefs(p).edit().clear().commit()
 +        desktop().edit().putInt("barColor", 11).putString("updToken", "current").commit()
 +        artwork.delete()
-+        assertNull(Backup.import(ctx, Uri.fromFile(backup)))
++        val importError = Backup.import(ctx, Uri.fromFile(backup))
++        assertNull(importError, importError)
 +        assertEquals(77, desktop().getInt("barColor", 0))
 +        assertEquals("current", desktop().getString("updToken", ""))
 +        assertTrue(prefs("deskpad_libart").getBoolean("wallAlways", false))
