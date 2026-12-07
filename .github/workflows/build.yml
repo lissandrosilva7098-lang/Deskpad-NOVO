@@ -203,9 +203,19 @@ jobs:
           mkdir -p "$stable" deltas
           # Esta versão é uma atualização da 1.76: não aceite uma chave nova por engano.
           gh release download latest --repo "$GITHUB_REPOSITORY" --pattern DeskPad.apk --dir "$stable"
-          previous=$("$signer" verify --print-certs "$stable/DeskPad.apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          asset_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest")
+          base_digest=$(jq -r '.assets[] | select(.name=="DeskPad.apk") | .digest // empty' <<< "$asset_json")
+          actual_digest=$(sha256sum "$stable/DeskPad.apk" | cut -d' ' -f1)
+          if [ "$base_digest" != "sha256:$actual_digest" ]; then
+            echo "::error::A cópia baixada não corresponde ao DeskPad.apk publicado."
+            exit 1
+          fi
+          report=$("$signer" verify --print-certs "$stable/DeskPad.apk")
+          previous=$(grep -Ei 'certificate SHA-256 digest:' <<< "$report" | sed -E 's/.*[[:space:]]([A-Fa-f0-9]{64})[[:space:]]*$/\1/' | grep -E '^[A-Fa-f0-9]{64}$' | tr '[:upper:]' '[:lower:]' | sort -u)
+          echo "Certificado da base: $previous"
+          echo "Certificado do par novo: $CERT"
           if [ -z "$previous" ] || [ "$previous" != "$CERT" ]; then
-            echo "::error::A assinatura mudou em relação ao DeskPad publicado. Preserve a chave existente."
+            echo "::error::A assinatura não confere com a publicação anterior."
             exit 1
           fi
           oldinfo=$("$badging" dump badging "$stable/DeskPad.apk" 2>/dev/null)
