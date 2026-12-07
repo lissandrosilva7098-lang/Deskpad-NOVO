@@ -15,7 +15,7 @@ index f537ef2..6f24a96 100644
      signingConfigs {
 diff --git a/app/src/main/java/com/deskpad/app/DiagnosticDownload.kt b/app/src/main/java/com/deskpad/app/DiagnosticDownload.kt
 new file mode 100644
-index 0000000..065be7e
+index 0000000..64638e7
 --- /dev/null
 +++ b/app/src/main/java/com/deskpad/app/DiagnosticDownload.kt
 @@ -0,0 +1,104 @@
@@ -81,7 +81,7 @@ index 0000000..065be7e
 +            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/")
 +            put(MediaStore.MediaColumns.IS_PENDING, 1)
 +        }
-+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
++        val uri = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
 +            ?: throw IOException("MediaStore não criou o arquivo")
 +        var published = false
 +        try {
