@@ -15,6 +15,10 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+concurrency:
+  group: deskpad-apk-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -125,24 +129,6 @@ jobs:
           grep -hoE 'tests="[0-9]+"[^>]*failures="[0-9]+"' app/build/test-results/testDebugUnitTest/*.xml 2>/dev/null | head -5
           exit $code
 
-      # 1.65: imagens da Biblioteca nos perfis visuais (1920x1080), para conferir com as referências sem o aparelho
-      - name: Imagens da Biblioteca
-        continue-on-error: true
-        run: |
-          cd "$PROJ"
-          gradle testDebugUnitTest -Pshots --no-daemon --console=plain 2>&1 | tail -40
-          ls -l app/build/shots || true
-          # as imagens também vão para o log (texto), para conferir mesmo sem baixar o artefato
-          for f in app/build/shots/*.jpg; do echo "SHOT-BEGIN $(basename "$f")"; base64 -w 3000 "$f"; echo "SHOT-END"; done
-
-      - name: Guardar as imagens da Biblioteca
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: biblioteca-imagens
-          retention-days: 2
-          path: ${{ env.PROJ }}/app/build/shots/
-
       - name: Conferir o APK
         run: |
           f=$(ls "$PROJ"/app/build/outputs/apk/"$VARIANT"/*.apk | head -1)
@@ -201,6 +187,42 @@ jobs:
           echo "DP_VER=$(grep -m1 -oE 'versionName *= *"[^"]+"' "$g" | sed -E 's/.*"([^"]+)"/\1/')" >> "$GITHUB_ENV"
           echo "DP_CODE=$(grep -m1 -oE 'versionCode *= *[0-9]+' "$g" | grep -oE '[0-9]+')" >> "$GITHUB_ENV"
 
+      - name: Gerar atualização incremental sem trocar a chave
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          badging=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          stable="$RUNNER_TEMP/deskpad-estavel"
+          mkdir -p "$stable" deltas
+          # Esta versão é uma atualização da 1.76: não aceite uma chave nova por engano.
+          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern DeskPad.apk --dir "$stable"
+          asset_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest")
+          base_digest=$(jq -r '.assets[] | select(.name=="DeskPad.apk") | .digest // empty' <<< "$asset_json")
+          actual_digest=$(sha256sum "$stable/DeskPad.apk" | cut -d' ' -f1)
+          if [ "$base_digest" != "sha256:$actual_digest" ]; then
+            echo "::error::A cópia baixada não corresponde ao DeskPad.apk publicado."
+            exit 1
+          fi
+          report=$("$signer" verify --print-certs "$stable/DeskPad.apk")
+          previous=$(grep -Ei 'certificate SHA-256 digest:' <<< "$report" | sed -E 's/.*[[:space:]]([A-Fa-f0-9]{64})[[:space:]]*$/\1/' | grep -E '^[A-Fa-f0-9]{64}$' | tr '[:upper:]' '[:lower:]' | sort -u)
+          echo "Certificado da base: $previous"
+          echo "Certificado do par novo: $CERT"
+          if [ -z "$previous" ] || [ "$previous" != "$CERT" ]; then
+            echo "::error::A assinatura não confere com a publicação anterior."
+            exit 1
+          fi
+          oldinfo=$("$badging" dump badging "$stable/DeskPad.apk" 2>/dev/null)
+          oldcode=$(sed -n "s/^package: name='com.deskpad.app' versionCode='\([0-9]*\)'.*/\1/p" <<< "$oldinfo")
+          test -n "$oldcode"
+          if [ "$oldcode" -lt "$DP_CODE" ]; then
+            python3 "$PROJ/tools/apk_delta.py" make "$stable/DeskPad.apk" DeskPad.apk "deltas/DeskPad-from-$oldcode.dpdelta"
+          fi
+          sha256sum DeskPad.apk DeskPad-Gamer-Bridge.apk > SHA256SUMS.txt
+          while IFS= read -r patch; do sha256sum "$patch" >> SHA256SUMS.txt; done < <(find deltas -name '*.dpdelta' -type f | sort)
+          du -h DeskPad.apk DeskPad-Gamer-Bridge.apk deltas
+
       - name: Guardar APK como artefato
         # 1.35: com a cota de artefatos do GitHub cheia, o envio falha; a release (abaixo) continua sendo publicada
         continue-on-error: true
@@ -211,6 +233,8 @@ jobs:
           path: |
             DeskPad.apk
             DeskPad-Gamer-Bridge.apk
+            deltas/*.dpdelta
+            SHA256SUMS.txt
 
       - name: Publicar link de download (Release "latest")
         # 1.33: só a main publica; compilar uma branch (Run workflow) só gera o artefato, sem trocar a release
@@ -221,4 +245,6 @@ jobs:
           if [ "$VARIANT" = "release" ]; then t="versão final assinada"; else t="versão de teste (debug)"; fi
           notes="DeskPad $DP_VER [deskpad-versao $DP_VER $DP_CODE]. Dois APKs prontos para instalar no Android ($t), compilados juntos com a mesma chave. Instale primeiro o DeskPad.apk e depois o DeskPad-Gamer-Bridge.apk (Bridge $BRIDGE_VER, código ${BRIDGE_SHA}). Sempre instale os dois da MESMA release: a permissão de encerramento só vale entre apps com a mesma assinatura. A partir da 1.39 a chave é sempre a mesma: dá para atualizar por cima, inclusive pelo próprio DeskPad (Configurações, Sobre, Atualizações). Se o Android recusar por causa de uma chave antiga, desinstale uma última vez (faça o backup do DeskPad antes). Certificado (SHA-256): $CERT"
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest DeskPad.apk DeskPad-Gamer-Bridge.apk --target "$GITHUB_SHA" --title "DeskPad e Gamer Bridge (mais recentes)" --notes "$notes"
+          shopt -s nullglob
+          patches=(deltas/*.dpdelta)
+          gh release create latest DeskPad.apk DeskPad-Gamer-Bridge.apk SHA256SUMS.txt "${patches[@]}" --target "$GITHUB_SHA" --title "DeskPad e Gamer Bridge (mais recentes)" --notes "$notes"
