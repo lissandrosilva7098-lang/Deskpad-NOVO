@@ -1,0 +1,1965 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 483abed..f537ef2 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -17,8 +17,8 @@ android {
+         applicationId = "com.deskpad.app"
+         minSdk = 26
+         targetSdk = 34
+-        versionCode = 77
+-        versionName = "1.76"
++        versionCode = 78
++        versionName = "1.77"
+     }
+ 
+     signingConfigs {
+diff --git a/app/src/main/aidl/com/deskpad/app/IPrivilegedService.aidl b/app/src/main/aidl/com/deskpad/app/IPrivilegedService.aidl
+index a01d908..0dfb6c9 100644
+--- a/app/src/main/aidl/com/deskpad/app/IPrivilegedService.aidl
++++ b/app/src/main/aidl/com/deskpad/app/IPrivilegedService.aidl
+@@ -31,4 +31,6 @@ interface IPrivilegedService {
+     void injectText(int displayId, String text) = 24;
+     String topActivity(int displayId) = 25;
+     String clickAt(int displayId, float x, float y, in String[] blocked) = 26;
++    int gameFocusState(int displayId, String packageName) = 27;
++    boolean requestGameFocusTap(int displayId, String packageName) = 28;
+ }
+diff --git a/app/src/main/java/com/deskpad/app/ApkDelta.kt b/app/src/main/java/com/deskpad/app/ApkDelta.kt
+new file mode 100644
+index 0000000..5e029b8
+--- /dev/null
++++ b/app/src/main/java/com/deskpad/app/ApkDelta.kt
+@@ -0,0 +1,97 @@
++package com.deskpad.app
++
++import java.io.DataInputStream
++import java.io.File
++import java.io.RandomAccessFile
++import java.security.MessageDigest
++
++/** DPAPK01: hashes (32 bytes each), source/target lengths (64-bit), op count (32-bit).
++ * All numbers are big endian. Each operation: mode byte, 32-bit length, then a literal
++ * of that length (0) or a 64-bit offset into the exact source APK (1).
++ * No ZIP re-encoding: the output must preserve its publisher's APK signature byte-for-byte.
++ */
++internal object ApkDelta {
++    const val LIMIT = 512L * 1024 * 1024
++    private const val OP_LIMIT = 100_000
++    private val MAGIC = "DPAPK01\n".toByteArray(Charsets.US_ASCII)
++
++    fun digestHex(file: File): String {
++        val md = MessageDigest.getInstance("SHA-256")
++        file.inputStream().buffered().use { stream ->
++            val buf = ByteArray(64 * 1024)
++            while (true) {
++                val n = stream.read(buf)
++                if (n < 0) break
++                md.update(buf, 0, n)
++            }
++        }
++        return hex(md.digest())
++    }
++
++    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
++
++    fun rebuild(source: File, patch: File, output: File, expectedSize: Long, expectedSha: String?) {
++        require(patch.length() in 93..LIMIT && expectedSize in 1..LIMIT) { "delta inválido" }
++        require(output.canonicalFile != source.canonicalFile && output.canonicalFile != patch.canonicalFile)
++        try {
++            DataInputStream(patch.inputStream().buffered()).use { ops ->
++                val magic = ByteArray(8).also { ops.readFully(it) }
++                require(magic.contentEquals(MAGIC)) { "formato de delta inválido" }
++                val sourceHash = ByteArray(32).also { ops.readFully(it) }
++                val targetHash = ByteArray(32).also { ops.readFully(it) }
++                val sourceSize = ops.readLong()
++                val targetSize = ops.readLong()
++                val opCount = ops.readInt()
++                require(sourceSize in 1..LIMIT && targetSize == expectedSize && opCount in 1..OP_LIMIT) {
++                    "tamanho de APK ou lista de operações inválidos"
++                }
++                require(expectedSha == null || expectedSha.equals(hex(targetHash), ignoreCase = true)) {
++                    "delta não corresponde à versão publicada"
++                }
++
++                val md = MessageDigest.getInstance("SHA-256")
++                val buf = ByteArray(64 * 1024)
++                RandomAccessFile(source, "r").use { base ->
++                    require(base.length() == sourceSize) { "APK base diferente" }
++                    while (true) {
++                        val n = base.read(buf)
++                        if (n < 0) break
++                        md.update(buf, 0, n)
++                    }
++                    require(MessageDigest.isEqual(sourceHash, md.digest())) { "APK base diferente" }
++                    var written = 0L
++                    output.outputStream().buffered().use { out ->
++                        repeat(opCount) {
++                            val mode = ops.readUnsignedByte()
++                            val len = ops.readInt()
++                            require(len > 0 && len.toLong() <= targetSize - written) { "operação longa demais" }
++                            when (mode) {
++                                0 -> Unit
++                                1 -> {
++                                    val pos = ops.readLong()
++                                    require(pos >= 0L && pos <= sourceSize - len) { "intervalo de cópia inválido" }
++                                    base.seek(pos)
++                                }
++                                else -> error("operação do delta desconhecida")
++                            }
++                            var left = len
++                            while (left > 0) {
++                                val n = minOf(left, buf.size)
++                                if (mode == 0) ops.readFully(buf, 0, n) else base.readFully(buf, 0, n)
++                                md.update(buf, 0, n)
++                                out.write(buf, 0, n)
++                                left -= n
++                            }
++                            written += len
++                        }
++                        require(written == targetSize && ops.read() == -1) { "delta incompleto ou com bytes extras" }
++                    }
++                    require(MessageDigest.isEqual(targetHash, md.digest())) { "SHA-256 do APK reconstruído inválido" }
++                }
++            }
++        } catch (e: Exception) {
++            output.delete()
++            throw e
++        }
++    }
++}
+diff --git a/app/src/main/java/com/deskpad/app/Backup.kt b/app/src/main/java/com/deskpad/app/Backup.kt
+index cd6dd16..17dc839 100644
+--- a/app/src/main/java/com/deskpad/app/Backup.kt
++++ b/app/src/main/java/com/deskpad/app/Backup.kt
+@@ -1,160 +1,320 @@
+ package com.deskpad.app
+ 
+ import android.content.Context
++import android.graphics.BitmapFactory
+ import android.net.Uri
++import android.util.AtomicFile
+ import org.json.JSONArray
+ import org.json.JSONObject
+ import java.io.File
++import java.io.InputStream
++import java.io.OutputStream
+ import java.util.zip.ZipEntry
+ import java.util.zip.ZipInputStream
+ import java.util.zip.ZipOutputStream
+ 
+ /**
+- * Backup de tudo o que você configurou: um único arquivo .zip com as preferências (cores, tema, barra, o que é jogo,
+- * controle, segurança bancária, atalhos…) e as imagens (papel de parede, papel animado e ponteiro "Minha imagem").
+- * Serve para guardar e repor tudo igual depois de atualizar ou reinstalar o app. Nada sai do aparelho sozinho.
++ * Backup manual dos ajustes e da Biblioteca. Não contém credenciais,
++ * conversas, memória do Nexus, jogos baixados, nem mídia capturada.
+  */
+ object Backup {
+-
+     private const val JSON = "deskpad-backup.json"
+-    private const val FORMAT = 1
++    private const val FORMAT = 2
++    private const val MB = 1024L * 1024L
++    private const val MAX_JSON = 4L * MB
++    private const val MAX_IMAGE = 32L * MB
++    private const val MAX_ANIMATED = 160L * MB
++    private const val MAX_TOTAL = 256L * MB
++    private const val MAX_ENTRIES = 512
++    private const val MAX_PREFS = 8192
++    private const val MAX_SET = 4096
++
++    private val BASE_PREFS = listOf("deskpad_desktop", "deskpad", "deskpad_bank")
++    private val PREFS = BASE_PREFS + listOf("deskpad_library", "deskpad_libart", "deskpad_playtime")
++    private val BASE_FILES = listOf("wallpaper.jpg", "wallpaper_anim.bin", "cursor.png")
++    private val LIBRARY_IMAGE = Regex("(?:(?:icon_|bg_)[A-Za-z0-9._-]{1,200}\\.img|(?:wallpaper|avatar|profilebg)\\.img|[a-z0-9]+-[0-9]+-[a-z0-9]+\\.png)")
++    private val DEVICE_STATE = Regex("^(look\\d+|[A-Za-z]*Fix\\d+|activePkg|held|manual|storageMode|savedPhoneHz|perfLast(?:At)?)$")
++    private val PRIVATE_KEY = Regex("token|password|senha|credential|authorization|apikey|cookie|secret|session|nexus", RegexOption.IGNORE_CASE)
++
++    private fun allowedKey(group: String, key: String): Boolean {
++        if (key.isEmpty() || key.length > 250 || DEVICE_STATE.matches(key) || PRIVATE_KEY.containsMatchIn(key) ||
++            key.startsWith("updPending") || key == "mouseTestLast") return false
++        return when (group) {
++            "deskpad_bank" -> key in setOf("enabled", "apps")
++            "deskpad_library" -> key in setOf("items", "seeded")
++            "deskpad_libart" -> key in setOf("wallAlways", "plainInfo", "dlColor2")
++            "deskpad_playtime" -> key == "data"
++            else -> group in BASE_PREFS
++        }
++    }
++
++    private fun fileLimit(path: String): Long? = when {
++        path == JSON -> MAX_JSON
++        path == "files/wallpaper_anim.bin" -> MAX_ANIMATED
++        BASE_FILES.any { path == "files/$it" } -> MAX_IMAGE
++        path.startsWith("files/library/") &&
++            LIBRARY_IMAGE.matches(path.removePrefix("files/library/")) -> MAX_IMAGE
++        else -> null
++    }
++
++    private fun copyBounded(input: InputStream, out: OutputStream, max: Long): Long {
++        val buffer = ByteArray(16 * 1024)
++        var total = 0L
++        while (true) {
++            val count = input.read(buffer)
++            if (count == -1) return total
++            total += count
++            require(total <= max) { "O backup excede o limite de tamanho." }
++            out.write(buffer, 0, count)
++        }
++    }
+ 
+-    /** Arquivos de preferências do app (nomes dos SharedPreferences). */
+-    private val PREFS = listOf("deskpad_desktop", "deskpad", "deskpad_bank")
++    // URLs pessoais podem conter credenciais ou links de acesso assinados. Não exportar
++    // nem importar esses atalhos. Preservar atalhos normais, apps e os jogos das lojas.
++    private fun cleanItems(value: String): String {
++        val arr = JSONArray(value)
++        require(arr.length() <= MAX_PREFS) { "Muitos itens na Biblioteca." }
++        val clean = JSONArray()
++        for (i in 0 until arr.length()) {
++            val item = arr.getJSONObject(i)
++            val url = item.optString("url")
++            if (url.contains("://")) {
++                val uri = Uri.parse(url)
++                if (uri.isHierarchical && (!uri.userInfo.isNullOrBlank() || !uri.encodedQuery.isNullOrBlank() ||
++                        !uri.encodedFragment.isNullOrBlank())) continue
++            }
++            clean.put(item)
++        }
++        return clean.toString()
++    }
+ 
+-    /** Imagens guardadas dentro do app. */
+-    private val FILES = listOf("wallpaper.jpg", "wallpaper_anim.bin", "cursor.png")
++    private fun encode(key: String, value: Any?): JSONObject? {
++        val result = JSONObject().put("k", key)
++        when (value) {
++            is Boolean -> result.put("t", "b").put("v", value)
++            is Int -> result.put("t", "i").put("v", value)
++            is Long -> result.put("t", "l").put("v", value.toString())
++            is Float -> if (value.isFinite()) result.put("t", "f").put("v", value.toString()) else return null
++            is String -> result.put("t", "s").put("v", value)
++            is Set<*> -> {
++                require(value.size <= MAX_SET)
++                val set = JSONArray()
++                for (item in value) set.put(item as String)
++                result.put("t", "set").put("v", set)
++            }
++            else -> return null
++        }
++        return result
++    }
+ 
+-    /** Marcas internas de atualização (look114…, mouseFix17) e dados do momento: nunca vêm do backup. */
+-    private val KEEP = Regex("^(look\\d+|[A-Za-z]*Fix\\d+|activePkg|held|manual|storageMode)$")
++    private fun decode(group: String, row: JSONObject): Any = when (row.getString("t")) {
++        "b" -> row.get("v") as Boolean
++        "i" -> row.get("v") as Int
++        "l" -> (row.get("v") as String).toLong()
++        "f" -> (row.get("v") as String).toFloat().also { require(it.isFinite()) }
++        "s" -> (row.get("v") as String).let {
++            if (group == "deskpad_library" && row.getString("k") == "items") cleanItems(it) else it
++        }
++        "set" -> row.getJSONArray("v").let { arr ->
++            require(arr.length() <= MAX_SET)
++            (0 until arr.length()).map { arr.get(it) as String }.toSet()
++        }
++        else -> throw IllegalArgumentException("Tipo de preferência desconhecido.")
++    }
+ 
+     fun suggestedName(): String {
+         val t = java.text.SimpleDateFormat("yyyy-MM-dd_HHmm", java.util.Locale.US).format(java.util.Date())
+         return "DeskPad-backup-$t.zip"
+     }
+ 
+-    /** Grava o backup em [uri]. Devolve null se deu certo, senão o motivo. */
++    @Synchronized
+     fun export(ctx: Context, uri: Uri): String? {
+         return try {
+-            val root = JSONObject()
+-            root.put("app", "DeskPad")
+-            root.put("format", FORMAT)
+             val ps = JSONObject()
+             for (name in PREFS) {
+                 val arr = JSONArray()
+-                for ((k, v) in ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all) {
+-                    // 1.39: o token do GitHub e o estado de uma atualização não vão para o arquivo de backup
+-                    if (k == "updToken" || k == "updPendingFrom") continue
+-                    val o = JSONObject()
+-                    o.put("k", k)
+-                    when (v) {
+-                        is Boolean -> { o.put("t", "b"); o.put("v", v) }
+-                        is Int -> { o.put("t", "i"); o.put("v", v) }
+-                        is Long -> { o.put("t", "l"); o.put("v", v.toString()) }
+-                        is Float -> { o.put("t", "f"); o.put("v", v.toString()) }
+-                        is String -> { o.put("t", "s"); o.put("v", v) }
+-                        is Set<*> -> {
+-                            o.put("t", "set")
+-                            val a = JSONArray()
+-                            for (x in v) a.put(x.toString())
+-                            o.put("v", a)
+-                        }
+-                        else -> continue
+-                    }
+-                    arr.put(o)
++                for ((key, value) in ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all) {
++                    if (!allowedKey(name, key)) continue
++                    val clean = if (name == "deskpad_library" && key == "items" && value is String) cleanItems(value) else value
++                    encode(key, clean)?.let { arr.put(it) }
+                 }
++                require(arr.length() <= MAX_PREFS) { "Muitas preferências para exportar." }
+                 ps.put(name, arr)
+             }
+-            root.put("prefs", ps)
+-            val out = ctx.contentResolver.openOutputStream(uri) ?: return "Não foi possível criar o arquivo."
++            val metadata = JSONObject().put("app", "DeskPad").put("format", FORMAT)
++                .put("prefs", ps).toString().toByteArray(Charsets.UTF_8)
++            require(metadata.size <= MAX_JSON) { "As preferências excedem o tamanho do backup." }
++            val files = BASE_FILES.map { it to File(ctx.filesDir, it) } +
++                File(ctx.filesDir, "library").listFiles().orEmpty()
++                    .filter { LIBRARY_IMAGE.matches(it.name) }.sortedBy { it.name }.map { "library/${it.name}" to it }
++            val existing = files.filter { it.second.isFile && it.second.length() > 0 }
++            require(existing.size < MAX_ENTRIES &&
++                existing.all { (name, file) -> file.length() <= (fileLimit("files/$name") ?: 0) } &&
++                metadata.size + existing.sumOf { it.second.length() } <= MAX_TOTAL) { "As imagens excedem o tamanho do backup." }
++            val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: return "Não foi possível criar o arquivo."
+             ZipOutputStream(out.buffered()).use { z ->
+                 z.putNextEntry(ZipEntry(JSON))
+-                z.write(root.toString().toByteArray(Charsets.UTF_8))
++                z.write(metadata)
+                 z.closeEntry()
+-                for (n in FILES) {
+-                    val f = File(ctx.filesDir, n)
+-                    if (!f.exists() || f.length() == 0L) continue
+-                    z.putNextEntry(ZipEntry("files/$n"))
+-                    f.inputStream().use { it.copyTo(z) }
++                var remaining = MAX_TOTAL - metadata.size
++                for ((name, file) in existing) {
++                    val path = "files/$name"
++                    z.putNextEntry(ZipEntry(path))
++                    remaining -= file.inputStream().use { copyBounded(it, z, minOf(remaining, fileLimit(path)!!)) }
+                     z.closeEntry()
+                 }
+             }
+             Diag.log("backup", "Backup exportado")
+             null
+-        } catch (t: Throwable) {
+-            "Não foi possível salvar o backup: " + t.javaClass.simpleName
++        } catch (e: Exception) {
++            "Não foi possível salvar o backup: " + (e.message?.takeIf { e is IllegalArgumentException } ?: e.javaClass.simpleName)
+         }
+     }
+ 
+-    /** Lê o backup de [uri] e aplica tudo. Devolve null se deu certo, senão o motivo. */
+-    fun import(ctx: Context, uri: Uri): String? {
+-        val tmp = ArrayList<Pair<String, File>>()
++    private fun validatedPrefs(root: JSONObject, ctx: Context): Map<String, Map<String, Any>> {
++        require(root.optString("app") == "DeskPad") { "Esse arquivo não é um backup do DeskPad." }
++        val version = root.optInt("format", -1)
++        require(version in 1..FORMAT) { "Formato de backup não suportado." }
++        val ps = root.getJSONObject("prefs")
++        return (if (version == 1) BASE_PREFS else PREFS).mapNotNull { name ->
++            if (!ps.has(name)) return@mapNotNull null
++            val arr = ps.getJSONArray(name)
++            require(arr.length() <= MAX_PREFS)
++            val values = LinkedHashMap<String, Any>()
++            val current = ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all
++            for (i in 0 until arr.length()) {
++                val row = arr.getJSONObject(i)
++                val key = row.getString("k")
++                if (!allowedKey(name, key)) continue
++                require(key !in values) { "Preferência duplicada." }
++                val restored = decode(name, row)
++                // Não gravar um tipo que faria o leitor desta versão falhar.
++                val expected = when (name to key) {
++                    "deskpad_library" to "items", "deskpad_playtime" to "data",
++                    "deskpad_bank" to "apps" -> String::class.java
++                    "deskpad_libart" to "wallAlways", "deskpad_libart" to "plainInfo",
++                    "deskpad_library" to "seeded", "deskpad_bank" to "enabled" -> Boolean::class.javaObjectType
++                    "deskpad_libart" to "dlColor2" -> Int::class.javaObjectType
++                    else -> null
++                }
++                require(expected == null || expected.isInstance(restored)) { "O backup contém um ajuste incompatível." }
++                if (name == "deskpad_playtime") JSONObject(restored as String)
++                val old = current[key]
++                require(old == null || (old is Set<*> && restored is Set<*>) || old.javaClass == restored.javaClass) {
++                    "O backup contém um ajuste incompatível."
++                }
++                values[key] = restored
++            }
++            name to values
++        }.toMap()
++    }
++
++    private fun applyPrefs(ctx: Context, group: String, values: Map<String, Any?>): Boolean {
++        val ed = ctx.getSharedPreferences(group, Context.MODE_PRIVATE).edit()
++        for ((k, v) in values) when (v) {
++            null -> ed.remove(k)
++            is Boolean -> ed.putBoolean(k, v)
++            is Int -> ed.putInt(k, v)
++            is Long -> ed.putLong(k, v)
++            is Float -> ed.putFloat(k, v)
++            is String -> ed.putString(k, v)
++            is Set<*> -> ed.putStringSet(k, v.map { it as String }.toSet())
++            else -> error("Preferência inválida")
++        }
++        return ed.commit()
++    }
++
++    private fun writeAtomic(dest: File, source: File) {
++        require(dest.parentFile?.let { it.isDirectory || it.mkdirs() } == true)
++        val file = AtomicFile(dest)
++        val out = file.startWrite()
+         try {
+-            var json: JSONObject? = null
++            source.inputStream().use { it.copyTo(out) }
++            file.finishWrite(out)
++        } catch (e: Exception) {
++            file.failWrite(out)
++            throw e
++        }
++    }
++
++    @Synchronized
++    fun import(ctx: Context, uri: Uri): String? {
++        var stage: File? = null
++        val undo = ArrayList<() -> Unit>()
++        return try {
++            val dir = java.nio.file.Files.createTempDirectory(ctx.cacheDir.toPath(), "deskpad-restore-").toFile()
++            stage = dir
++            val found = LinkedHashMap<String, File>()
+             val input = ctx.contentResolver.openInputStream(uri) ?: return "Não foi possível abrir o arquivo."
++            var remaining = MAX_TOTAL
+             ZipInputStream(input.buffered()).use { z ->
+                 while (true) {
+                     val e = z.nextEntry ?: break
+-                    if (e.name == JSON) {
+-                        json = JSONObject(String(z.readBytes(), Charsets.UTF_8))
+-                    } else if (e.name.startsWith("files/")) {
+-                        val n = e.name.removePrefix("files/")
+-                        if (n in FILES) {
+-                            val t = File(ctx.filesDir, "$n.import")
+-                            t.outputStream().use { z.copyTo(it) }
+-                            tmp.add(Pair(n, t))
+-                        }
++                    val max = fileLimit(e.name)
++                    require(!e.isDirectory && max != null && e.name !in found && found.size < MAX_ENTRIES) {
++                        "O backup contém entradas inválidas ou duplicadas."
+                     }
++                    require(e.size <= max && e.size <= remaining) { "O backup excede o limite de tamanho." }
++                    val file = File(dir, "entry-${found.size}")
++                    val size = file.outputStream().use { copyBounded(z, it, minOf(max, remaining)) }
++                    require(size > 0) { "O backup contém um arquivo vazio." }
++                    remaining -= size
+                     z.closeEntry()
++                    found[e.name] = file
+                 }
+             }
+-            val root = json
+-            if (root == null || root.optString("app") != "DeskPad") {
+-                tmp.forEach { it.second.delete() }
+-                return "Esse arquivo não é um backup do DeskPad."
++            val metadata = found.remove(JSON) ?: throw IllegalArgumentException("Esse arquivo não é um backup do DeskPad.")
++            val root = JSONObject(metadata.readText(Charsets.UTF_8))
++            val prefs = validatedPrefs(root, ctx)
++            val format = root.optInt("format")
++            require(format != 1 || found.keys.none { it.startsWith("files/library/") }) { "A versão do backup não corresponde ao conteúdo." }
++            for ((path, file) in found) {
++                if (path == "files/wallpaper_anim.bin") continue // Pode ser vídeo, GIF ou WebP.
++                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++                BitmapFactory.decodeFile(file.absolutePath, options)
++                require(options.outWidth in 1..16384 && options.outHeight in 1..16384 &&
++                    options.outWidth.toLong() * options.outHeight <= 50_000_000) { "O backup contém uma imagem inválida ou grande demais." }
+             }
+-            val ps = root.getJSONObject("prefs")
+-            for (name in PREFS) {
+-                val arr = ps.optJSONArray(name) ?: continue
+-                val ed = ctx.getSharedPreferences(name, Context.MODE_PRIVATE).edit()
+-                for (i in 0 until arr.length()) {
+-                    val o = arr.getJSONObject(i)
+-                    val k = o.getString("k")
+-                    if (KEEP.matches(k)) continue
+-                    when (o.getString("t")) {
+-                        "b" -> ed.putBoolean(k, o.getBoolean("v"))
+-                        "i" -> ed.putInt(k, o.getInt("v"))
+-                        "l" -> ed.putLong(k, o.getString("v").toLong())
+-                        "f" -> ed.putFloat(k, o.getString("v").toFloat())
+-                        "s" -> ed.putString(k, o.getString("v"))
+-                        "set" -> {
+-                            val a = o.getJSONArray("v")
+-                            val s = HashSet<String>()
+-                            for (j in 0 until a.length()) s.add(a.getString(j))
+-                            ed.putStringSet(k, s)
+-                        }
++            // Validar e guardar tudo que pode mudar antes do primeiro efeito no app.
++            var rollbackRemaining = MAX_TOTAL
++            val originals = found.keys.associateWith { path ->
++                val dest = File(ctx.filesDir, path.removePrefix("files/"))
++                if (!dest.exists()) null
++                else File(dir, "previous-${found.keys.indexOf(path)}").also { previous ->
++                    val limit = fileLimit(path)!!
++                    require(dest.isFile && dest.length() <= limit && dest.length() <= rollbackRemaining) {
++                        "Não há espaço reservado suficiente para restaurar com segurança."
++                    }
++                    rollbackRemaining -= dest.inputStream().use { old ->
++                        previous.outputStream().use { copyBounded(old, it, minOf(rollbackRemaining, limit)) }
+                     }
+                 }
+-                ed.commit()
+             }
+-            // imagens: troca as do app pelas do backup (e apaga as que o backup não tinha, para o papel de parede bater)
+-            val got = tmp.map { it.first }.toSet()
+-            for (n in FILES) {
+-                if (n !in got) File(ctx.filesDir, n).delete()
++            for ((path, source) in found) {
++                val dest = File(ctx.filesDir, path.removePrefix("files/"))
++                val old = originals[path]
++                undo.add { if (old != null) writeAtomic(dest, old) else dest.delete() }
++                writeAtomic(dest, source)
+             }
+-            for ((n, t) in tmp) {
+-                val dest = File(ctx.filesDir, n)
+-                dest.delete()
+-                if (!t.renameTo(dest)) {
+-                    t.copyTo(dest, true)
+-                    t.delete()
+-                }
++            for ((group, values) in prefs) {
++                val prev = ctx.getSharedPreferences(group, Context.MODE_PRIVATE).all
++                val old = values.keys.associateWith { prev[it] }
++                undo.add { check(applyPrefs(ctx, group, old)) }
++                check(applyPrefs(ctx, group, values)) { "Não foi possível gravar um ajuste." }
+             }
++            LibraryArt.changed()
+             Diag.log("backup", "Backup importado")
+-            return null
+-        } catch (t: Throwable) {
+-            tmp.forEach { it.second.delete() }
+-            return "Não foi possível ler o backup: " + t.javaClass.simpleName
++            null
++        } catch (e: Exception) {
++            var rolledBack = true
++            for (revert in undo.asReversed()) {
++                try { revert() } catch (_: Exception) { rolledBack = false }
++            }
++            val detail = e.message?.takeIf { e is IllegalArgumentException } ?: e.javaClass.simpleName
++            if (rolledBack) "Não foi possível ler o backup: $detail"
++            else "A restauração falhou e não foi possível reverter todos os ajustes. Guarde o original e tente novamente."
++        } finally {
++            stage?.deleteRecursively()
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/deskpad/app/DesktopPresentation.kt b/app/src/main/java/com/deskpad/app/DesktopPresentation.kt
+index a33df62..9cfd3e6 100644
+--- a/app/src/main/java/com/deskpad/app/DesktopPresentation.kt
++++ b/app/src/main/java/com/deskpad/app/DesktopPresentation.kt
+@@ -229,13 +229,21 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+     @Volatile
+     private var focusLent = false
+ 
+-    /** 1.33: o mouse está com o jogo (captura do Android no jogo) e não com o DeskPad. */
++    /** Sessão de mouse delegada ao jogo. O foco do Android não prova que o jogo capturou o ponteiro. */
+     @Volatile
+     var gameMouse = false
+         private set
+ 
+     /** O mouse foi entregue ao jogo pelo botão direito (então o foco do Android fica emprestado ao jogo). */
+     private var gameMouseByToggle = false
++    @Volatile
++    var gameMousePending = false
++        private set
++    @Volatile
++    private var gameMouseGeneration = 0L
++    private val gameMouseTimeout = Runnable {
++        if (gameMousePending) cancelGameMouse("tempo esgotado", returnToPhone = true, showFailure = true)
++    }
+     private var gameMouseAt = 0L
+ 
+     /**
+@@ -1298,6 +1306,7 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+     }
+ 
+     override fun onStop() {
++        cancelGameMouse("sessão do monitor encerrada", returnToPhone = false)
+         if (current === this) current = null
+         // 1.61b: devolve a frequência da tela do celular
+         run {
+@@ -2531,6 +2540,7 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+ 
+     /** Desktop vira só o cursor sobre o jogo; teclado, controle e toque vão para o display do jogo. */
+     fun enterGameMode(target: Int, label: String, pkg: String, component: String = "", icon: Drawable? = null) {
++        cancelGameMouse("troca de jogo", returnToPhone = false)
+         closePanel()
+         closeCtx()
+         if (recCounting) cancelRecCount()
+@@ -2630,17 +2640,7 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+             suspendedGames.add(SuspendedGame(gameDisplayId, gameLabel, gamePkg, gameComp, gameIcon))
+         }
+         Diag.log("jogo", "Modo jogo desligado" + if (keepOpen) " (jogo segue aberto na barra)" else "")
+-        // 1.33: o mouse sempre volta ao DeskPad ao sair do jogo
+-        val hadGameMouse = gameMouse
+-        gameMouse = false
+-        gameMouseByToggle = false
+-        focusLent = false
+-        stopRightWatch()
+-        if (hadGameMouse) {
+-            onMouseToGame?.invoke(false)
+-            gameAccel(false)
+-            ShizukuHelper.launch { this.exec(arrayOf("am", "start", "--display", "0", "-n", "com.deskpad.app/.TouchpadActivity")) }
+-        }
++        cancelGameMouse("saída do jogo", returnToPhone = true)
+         gameDisplayId = -1
+         ui.removeCallbacks(hideCursor)
+         cursorView.visibility = View.VISIBLE
+@@ -4738,61 +4738,110 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+         return true
+     }
+ 
+-    /**
+-     * Entrega o mouse ao jogo: a tela do celular solta a captura e o foco do Android vai para o jogo (o mesmo pedido que abre o
+-     * jogo; ele só volta para a frente). O jogo pega a captura do mouse sozinho, como num celular sem o DeskPad.
+-     */
+-    /** 1.68: alterna o mouse entre o jogo (olhar/mirar) e o cursor do DeskPad (menus). Atalho Ctrl+Alt+M no jogo. */
++    /** Alterna entre o cursor do DeskPad e o envio do mouse ao jogo. */
+     fun toggleGameMouse() {
+         if (gameDisplayId < 0 || bankMode) return
+-        if (gameMouse) freeMouseFromGame("atalho") else giveMouseToGame(true)
++        if (gameMouse || gameMousePending) freeMouseFromGame("atalho") else giveMouseToGame(true)
+     }
+ 
+     fun giveMouseToGame(own: Boolean = false) {
+-        if (!own && !rightToggleWanted()) return
+-        val svc = ShizukuHelper.service
+-        if (svc == null) {
+-            showBanner("Sem o Shizuku o DeskPad não consegue passar o mouse para o jogo", 3000)
++        if ((!own && !rightToggleWanted()) || bankMode || gameMouse || gameMousePending || gameDisplayId <= 0) return
++        if (ShizukuHelper.service == null) {
++            showBanner("Shizuku desconectado: o mouse fica no DeskPad", 3000)
+             return
+         }
+         val id = gameDisplayId
+         val comp = gameComp
+-        gameMouse = true
+-        gameMouseByToggle = true
+-        gameMouseAt = SystemClock.uptimeMillis()
++        val pkg = comp.substringBefore('/')
++        if (pkg.isBlank() || pkg != gamePkg || BankGuard.isProtected(context, pkg)) return
++        val gen = ++gameMouseGeneration
++        gameMousePending = true
+         focusLent = true
+         ui.removeCallbacks(reclaimRun)
+         ui.removeCallbacks(reclaimHardRun)
+         closeHudPanel()
+         hideGamePill()
+-        cursorView.visibility = View.INVISIBLE
++        // A janela do telefone solta a captura, mas ainda não registramos a troca como concluída.
+         onMouseToGame?.invoke(true)
+-        gameAccel(true)
+-        if (!own) startRightWatch()
+-        showBanner(if (own) "Mouse inteiro no jogo · Win+D ou o botão do controle voltam" else "Mouse no jogo · botão direito libera", 2600)
+-        Diag.log("mouse", "Botão direito: mouse entregue ao jogo " + gameLabel + " (tela " + id + ")")
++        showBanner("Transferindo o foco do mouse…", 1500)
++        Diag.log("mouse", "Solicitação de foco para " + gameLabel + " (tela " + id + ")")
++        ui.postDelayed(gameMouseTimeout, 4000L)
++
+         ShizukuHelper.launch {
+-            val r = this.exec(arrayOf("am", "start", "--display", id.toString(), "-n", comp))
+-            Diag.log("mouse", "Foco emprestado ao jogo: " + r.trim().replace('\n', ' ').take(140))
+-            // 1.76: com o jogo já aberto o "am start" só entrega o pedido ("intent has been delivered") e o foco do Android
+-            // continua na tela do celular: o mouse seguia no DeskPad. Um toque SEM a marca de "não mudar o foco" no canto
+-            // da tela do jogo leva o foco (e o mouse) para lá; é cancelado em seguida para o jogo não contar como clique.
+-            try {
+-                SystemClock.sleep(250)
+-                if (gameMouse && gameDisplayId == id) {
+-                    val t0 = SystemClock.uptimeMillis()
+-                    this.injectTouch(id, MotionEvent.ACTION_DOWN, 2f, 2f, t0)
+-                    SystemClock.sleep(40)
+-                    this.injectTouch(id, MotionEvent.ACTION_CANCEL, 2f, 2f, t0)
+-                    Diag.log("mouse", "Foco do Android levado à tela do jogo (toque no canto, cancelado)")
++            fun active() = gen == gameMouseGeneration && gameMousePending && !BankGuard.active
++            val confirmed = try {
++                var state = if (active()) this.gameFocusState(id, pkg) else GameMouseFocus.UNKNOWN
++                if (active() && state != GameMouseFocus.CONFIRMED) {
++                    this.exec(arrayOf("am", "start", "--display", id.toString(), "-n", comp))
++                    if (active()) SystemClock.sleep(110)
++                    if (active()) state = this.gameFocusState(id, pkg)
++                }
++                if (active() && state == GameMouseFocus.WINDOW_ONLY) {
++                    // Uma única tentativa, somente quando a janela local já pertence ao jogo.
++                    val accepted = this.requestGameFocusTap(id, pkg)
++                    if (active()) Diag.log("mouse", if (accepted) "Toque de foco aceito; confirmando janela" else "Toque de foco não confirmado pelo Android")
++                }
++                repeat(3) {
++                    if (active() && state != GameMouseFocus.CONFIRMED) {
++                        SystemClock.sleep(90)
++                        if (active()) state = this.gameFocusState(id, pkg)
++                    }
++                }
++                active() && state == GameMouseFocus.CONFIRMED
++            } catch (t: Exception) {
++                if (active()) Diag.log("mouse", "Consulta de foco indisponível: " + t.javaClass.simpleName)
++                false
++            }
++            ui.post {
++                if (gen != gameMouseGeneration || !gameMousePending || id != gameDisplayId || gamePkg != pkg) return@post
++                if (!confirmed || bankMode || BankGuard.active) {
++                    cancelGameMouse("foco do jogo não confirmado", returnToPhone = !BankGuard.active, showFailure = !BankGuard.active)
++                    return@post
++                }
++                ui.removeCallbacks(gameMouseTimeout)
++                gameMousePending = false
++                gameMouse = true
++                gameMouseByToggle = true
++                gameMouseAt = SystemClock.uptimeMillis()
++                cursorView.visibility = View.INVISIBLE
++                gameAccel(true)
++                if (!own) startRightWatch()
++                showBanner("Jogo em foco · a captura depende do jogo · Win+D volta", 2800)
++                Diag.log("mouse", "Foco da janela do jogo confirmado na tela " + id + "; captura do ponteiro não verificada")
++            }
++        }
++    }
++
++    private fun cancelGameMouse(why: String, returnToPhone: Boolean, showFailure: Boolean = false) {
++        if (!gameMouse && !gameMousePending) return
++        val gen = ++gameMouseGeneration
++        ui.removeCallbacks(gameMouseTimeout)
++        val active = gameMouse
++        gameMousePending = false
++        gameMouse = false
++        gameMouseByToggle = false
++        gameMouseAt = SystemClock.uptimeMillis()
++        focusLent = false
++        stopRightWatch()
++        onMouseToGame?.invoke(false)
++        if (active) gameAccel(false)
++        if (gameDisplayId >= 0 && !bankMode && !BankGuard.active) {
++            cursorView.visibility = View.VISIBLE
++            pokeCursor()
++            if (showFailure) showBanner("Foco do jogo não confirmado. Retomando o cursor do DeskPad.", 3000)
++        }
++        Diag.log("mouse", "Sessão do mouse no jogo encerrada (" + why + ")")
++        if (returnToPhone && !bankMode && !BankGuard.active) {
++            ShizukuHelper.launch {
++                if (gen == gameMouseGeneration && !BankGuard.active) {
++                    this.exec(arrayOf("am", "start", "--display", "0", "-n", "com.deskpad.app/.TouchpadActivity"))
+                 }
+-            } catch (t: Throwable) {
+-                Diag.log("mouse", "Não consegui levar o foco ao jogo: " + t.message)
+             }
+         }
+     }
+ 
+     private var accelSaved: String? = null
++    private val accelLock = Any()
+ 
+     /**
+      * 1.70: com o mouse inteiro no jogo, a aceleração do ponteiro do Android fica desligada. Com ela ligada, o jogo (que lê o
+@@ -4800,17 +4849,24 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+      */
+     private fun gameAccel(off: Boolean) {
+         ShizukuHelper.launch {
+-            try {
+-                if (off) {
+-                    if (accelSaved == null) accelSaved = this.exec(arrayOf("settings", "get", "system", "mouse_pointer_acceleration_enabled")).trim()
+-                    this.exec(arrayOf("settings", "put", "system", "mouse_pointer_acceleration_enabled", "0"))
+-                } else {
+-                    val v = accelSaved ?: return@launch
+-                    accelSaved = null
+-                    if (v == "null" || v.isEmpty()) this.exec(arrayOf("settings", "delete", "system", "mouse_pointer_acceleration_enabled"))
+-                    else this.exec(arrayOf("settings", "put", "system", "mouse_pointer_acceleration_enabled", v))
++            synchronized(accelLock) {
++                if (off != gameMouse || (off && BankGuard.active)) return@synchronized
++                try {
++                    if (off) {
++                        if (accelSaved == null) {
++                            val previous = this.exec(arrayOf("settings", "get", "system", "mouse_pointer_acceleration_enabled")).trim()
++                            if (previous !in setOf("0", "1", "null")) return@synchronized
++                            accelSaved = previous
++                        }
++                        this.exec(arrayOf("settings", "put", "system", "mouse_pointer_acceleration_enabled", "0"))
++                    } else {
++                        val previous = accelSaved ?: return@synchronized
++                        if (previous == "null") this.exec(arrayOf("settings", "delete", "system", "mouse_pointer_acceleration_enabled"))
++                        else this.exec(arrayOf("settings", "put", "system", "mouse_pointer_acceleration_enabled", previous))
++                        accelSaved = null
++                    }
++                } catch (_: Throwable) {
+                 }
+-            } catch (_: Throwable) {
+             }
+         }
+     }
+@@ -4860,23 +4916,7 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+ 
+     /** Pega o mouse de volta do jogo: foco e captura voltam para a tela do DeskPad no celular; o jogo continua aberto. */
+     fun freeMouseFromGame(why: String) {
+-        if (!gameMouse) return
+-        stopRightWatch()
+-        gameMouse = false
+-        gameMouseByToggle = false
+-        gameMouseAt = SystemClock.uptimeMillis()
+-        focusLent = false
+-        onMouseToGame?.invoke(false)
+-        gameAccel(false)
+-        if (gameDisplayId >= 0) {
+-            cursorView.visibility = View.VISIBLE
+-            pokeCursor()
+-            showBanner("Mouse livre · botão direito devolve ao jogo", 2200)
+-        }
+-        Diag.log("mouse", "Mouse de volta ao DeskPad (" + why + ")")
+-        ShizukuHelper.launch {
+-            this.exec(arrayOf("am", "start", "--display", "0", "-n", "com.deskpad.app/.TouchpadActivity"))
+-        }
++        cancelGameMouse(why, returnToPhone = true)
+     }
+ 
+     /** O serviço de acessibilidade viu o botão direito (mesmo com o jogo segurando o mouse). */
+@@ -4891,7 +4931,7 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+ 
+     /** A tela do DeskPad no celular perdeu o foco durante o jogo: o jogo (ou outro app) ficou com o mouse. */
+     fun deskLostFocus() {
+-        if (!rightToggleWanted() || gameDisplayId < 0 || gameMouse || bankMode) return
++        if (!rightToggleWanted() || gameDisplayId < 0 || gameMouse || gameMousePending || bankMode) return
+         gameMouse = true
+         gameMouseByToggle = false
+         gameMouseAt = SystemClock.uptimeMillis()
+@@ -4900,15 +4940,8 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+ 
+     /** A tela do DeskPad no celular voltou a ter o foco: o mouse está com o DeskPad de novo. */
+     fun deskGotFocus() {
+-        if (!gameMouse) return
+-        stopRightWatch()
+-        gameMouse = false
+-        gameMouseByToggle = false
+-        focusLent = false
+-        if (gameDisplayId >= 0) {
+-            cursorView.visibility = View.VISIBLE
+-            pokeCursor()
+-        }
++        // Pode haver mudanças transitórias durante a negociação; o timeout decide.
++        if (!gameMousePending) cancelGameMouse("foco voltou ao telefone", returnToPhone = false)
+     }
+ 
+     /**
+@@ -10423,6 +10456,7 @@ class DesktopPresentation(ctx: Context, display: Display) : Presentation(ctx, di
+             resizeWin = null
+             resizeDir = 0
+             bankMode = true
++            cancelGameMouse("modo bancário", returnToPhone = false)
+             if (recCounting) cancelRecCount()
+             if (isRecording()) {
+                 Diag.log("gravação", "Gravação parada: modo de segurança bancária")
+diff --git a/app/src/main/java/com/deskpad/app/GameMouseFocus.kt b/app/src/main/java/com/deskpad/app/GameMouseFocus.kt
+new file mode 100644
+index 0000000..f34566a
+--- /dev/null
++++ b/app/src/main/java/com/deskpad/app/GameMouseFocus.kt
+@@ -0,0 +1,46 @@
++package com.deskpad.app
++
++/** Leitura conservadora de WindowManager. Ter uma Activity no topo do display não prova foco global. */
++internal object GameMouseFocus {
++    const val UNKNOWN = 0
++    const val WINDOW_ONLY = 1
++    const val CONFIRMED = 2
++    const val OTHER_WINDOW = 3
++
++    private val topDisplay = Regex("""^m(?:TopFocused|Focused)DisplayId=(-?\d+)\b""")
++    private val display = Regex("""^(?:Display:\s+mDisplayId=|Display\s+#)(\d+)\b""")
++    private val focusedWindow = Regex("""^mCurrentFocus=Window\{[^}]*\bu\d+\s+([A-Za-z0-9_.]+)/[^}]*}""")
++
++    fun isFocusLine(line: String): Boolean = topDisplay.containsMatchIn(line) || display.containsMatchIn(line) ||
++        line.startsWith("mCurrentFocus=") || "DUMP TIMEOUT" in line || "Permission Denial" in line
++
++    fun read(dump: String, targetDisplay: Int, targetPackage: String): Int {
++        if (targetDisplay <= 0 || targetPackage.isBlank() || "DUMP TIMEOUT" in dump ||
++            "tempo esgotado" in dump || "Permission Denial" in dump) return UNKNOWN
++        var focusedDisplay: Int? = null
++        var section: Int? = null
++        var windowPackage: String? = null
++        for (raw in dump.lineSequence()) {
++            val line = raw.trim()
++            val top = topDisplay.find(line)?.groupValues?.get(1)?.toIntOrNull()
++            if (top != null) {
++                if (focusedDisplay != null && focusedDisplay != top) return UNKNOWN
++                focusedDisplay = top
++                continue
++            }
++            val header = display.find(line)?.groupValues?.get(1)?.toIntOrNull()
++            if (header != null) {
++                section = header
++                continue
++            }
++            if (section == targetDisplay) {
++                val pkg = focusedWindow.find(line)?.groupValues?.get(1) ?: continue
++                if (windowPackage != null && windowPackage != pkg) return UNKNOWN
++                windowPackage = pkg
++            }
++        }
++        if (focusedDisplay == null || focusedDisplay < 0 || windowPackage == null) return UNKNOWN
++        if (windowPackage != targetPackage) return OTHER_WINDOW
++        return if (focusedDisplay == targetDisplay) CONFIRMED else WINDOW_ONLY
++    }
++}
+diff --git a/app/src/main/java/com/deskpad/app/PrivilegedService.kt b/app/src/main/java/com/deskpad/app/PrivilegedService.kt
+index 43fb93d..4730f3e 100644
+--- a/app/src/main/java/com/deskpad/app/PrivilegedService.kt
++++ b/app/src/main/java/com/deskpad/app/PrivilegedService.kt
+@@ -1031,30 +1031,40 @@ class PrivilegedService : IPrivilegedService.Stub() {
+         }
+     }
+ 
+-    private fun run(args: Array<String>): String {
++    private fun run(args: Array<String>, onlyFocus: Boolean = false): String {
+         return try {
+             val p = ProcessBuilder(args.toList()).redirectErrorStream(true).start()
+             val sb = StringBuilder()
+             val reader = Thread {
+                 try {
+                     p.inputStream.bufferedReader().use { r ->
+-                        val buf = CharArray(4096)
+-                        while (true) {
+-                            val n = r.read(buf)
+-                            if (n < 0) break
+-                            if (sb.length < 200000) sb.append(buf, 0, n)
++                        if (onlyFocus) {
++                            r.forEachLine { raw ->
++                                val line = raw.trim()
++                                if (sb.length < 12_000 && (GameMouseFocus.isFocusLine(line))) sb.append(line).append('\n')
++                            }
++                        } else {
++                            val buf = CharArray(4096)
++                            while (true) {
++                                val n = r.read(buf)
++                                if (n < 0) break
++                                if (sb.length < 200000) sb.append(buf, 0, n)
++                            }
+                         }
+                     }
+                 } catch (t: Throwable) {
+                 }
+             }
+             reader.start()
+-            if (!p.waitFor(30, TimeUnit.SECONDS)) {
+-                p.destroyForcibly()
+-                sb.append("\n[tempo esgotado: comando encerrado apos 30s]")
++            val inTime = p.waitFor(if (onlyFocus) 2 else 30, TimeUnit.SECONDS)
++            if (!inTime) p.destroyForcibly()
++            reader.join(if (onlyFocus) 200 else 1500)
++            if (onlyFocus && (!inTime || reader.isAlive || p.exitValue() != 0)) {
++                "[tempo esgotado ou falha na consulta de foco]"
++            } else {
++                if (!inTime) sb.append("\n[tempo esgotado: comando encerrado apos 30s]")
++                sb.toString()
+             }
+-            reader.join(1500)
+-            sb.toString()
+         } catch (t: Throwable) {
+             "EXCECAO: " + t.javaClass.simpleName + ": " + t.message
+         }
+@@ -1624,6 +1634,45 @@ class PrivilegedService : IPrivilegedService.Stub() {
+      * modelos 3D, arrastam e abrem o menu do botão direito como no PC. [MOUSE_RIGHT] junto = botão direito.
+      * As ações de mouse aceitas são DOWN, MOVE, UP, CANCEL e HOVER_ENTER/MOVE/EXIT. Sem a marca, é o toque de sempre.
+      */
++    // Relata apenas o estado do pacote solicitado. Não expõe nomes das outras janelas.
++    override fun gameFocusState(displayId: Int, packageName: String): Int {
++        if (displayId <= 0 || !pkgRe.matches(packageName)) return GameMouseFocus.UNKNOWN
++        // "window displays" inclui janelas por display, mas não o mTopFocusedDisplayId no AOSP.
++        val snapshot = run(arrayOf("dumpsys", "-t", "1", "window"), onlyFocus = true)
++        return GameMouseFocus.read(snapshot, displayId, packageName)
++    }
++
++    // Restrito ao pacote que já tem janela em foco no display do jogo. Nenhum ACTION_UP é enviado.
++    override fun requestGameFocusTap(displayId: Int, packageName: String): Boolean {
++        if (gameFocusState(displayId, packageName) != GameMouseFocus.WINDOW_ONLY) return false
++        val now = SystemClock.uptimeMillis()
++        val down = fingerEvent(MotionEvent.ACTION_DOWN, 2f, 2f, now, 0)
++        return try {
++            // Mode 1 (WAIT_FOR_RESULT) diz se o InputDispatcher aceitou o evento, não prova foco/captura.
++            val accepted = injectChecked(down, displayId)
++            val cancel = fingerEvent(MotionEvent.ACTION_CANCEL, 2f, 2f, now, 0)
++            try {
++                val released = injectChecked(cancel, displayId)
++                accepted && released
++            } finally {
++                cancel.recycle()
++            }
++        } finally {
++            down.recycle()
++        }
++    }
++
++    private fun injectChecked(event: InputEvent, displayId: Int): Boolean {
++        val manager = im ?: return false
++        val setter = setDisplay ?: return false
++        return try {
++            setter.invoke(event, displayId)
++            (injectA?.invoke(manager, event, 1) ?: injectB?.invoke(manager, event, 1, -1)) == true
++        } catch (_: Throwable) {
++            false
++        }
++    }
++
+     override fun injectTouch(displayId: Int, action: Int, x: Float, y: Float, downTime: Long) {
+         val act = action and 0xFF
+         val evFlags = if ((action and NO_FOCUS) != 0) FLAG_NO_FOCUS_CHANGE else 0
+@@ -1631,6 +1680,15 @@ class PrivilegedService : IPrivilegedService.Stub() {
+             injectMouse(displayId, act, (action and MOUSE_RIGHT) != 0, x, y, downTime, evFlags)
+             return
+         }
++        val ev = fingerEvent(act, x, y, downTime, evFlags)
++        try {
++            inject(ev, displayId)
++        } finally {
++            ev.recycle()
++        }
++    }
++
++    private fun fingerEvent(act: Int, x: Float, y: Float, downTime: Long, evFlags: Int): MotionEvent {
+         val now = SystemClock.uptimeMillis()
+         val p = MotionEvent.PointerProperties()
+         p.id = 0
+@@ -1640,13 +1698,11 @@ class PrivilegedService : IPrivilegedService.Stub() {
+         c.y = y
+         c.pressure = if (act == MotionEvent.ACTION_UP) 0f else 1f
+         c.size = 1f
+-        val ev = MotionEvent.obtain(
++        return MotionEvent.obtain(
+             downTime, now, act, 1,
+             arrayOf(p), arrayOf(c), 0, 0, 1f, 1f,
+             0, 0, InputDevice.SOURCE_TOUCHSCREEN, evFlags
+         )
+-        inject(ev, displayId)
+-        ev.recycle()
+     }
+ 
+     /** MotionEvent.setActionButton não é API pública: chamado por reflexão (este processo já usa reflexão). */
+diff --git a/app/src/main/java/com/deskpad/app/SettingsPages.kt b/app/src/main/java/com/deskpad/app/SettingsPages.kt
+index fc6cf01..2307677 100644
+--- a/app/src/main/java/com/deskpad/app/SettingsPages.kt
++++ b/app/src/main/java/com/deskpad/app/SettingsPages.kt
+@@ -3988,7 +3988,8 @@ internal class SettingsPages(
+                 "Acesso aos arquivos liberado" +
+                     (if (m == 1) " (uma vez: acaba quando você fechar o DeskPad)" else if (m == 2) " (sempre)" else "") + "."
+             )
+-            btn("Exportar tudo agora (pasta DeskPad/Backups)") { cb.backupNow() }
++            btn("Exportar backup (pasta DeskPad/Backups)") { cb.backupNow() }
++            note("Inclui ajustes, Biblioteca, capas personalizadas e histórico de jogo. Não inclui senhas, contas, memória do Nexus ou jogos baixados.")
+             btn("Escolher um backup para importar…") { cb.go("backup_arquivos") }
+             btn("Tirar o acesso aos arquivos") { cb.revokeStorage() }
+             note("Ao tirar o acesso, o Android pode fechar o DeskPad na hora (é só abrir de novo).")
+diff --git a/app/src/main/java/com/deskpad/app/ShizukuHelper.kt b/app/src/main/java/com/deskpad/app/ShizukuHelper.kt
+index 0825d9a..cfc3e61 100644
+--- a/app/src/main/java/com/deskpad/app/ShizukuHelper.kt
++++ b/app/src/main/java/com/deskpad/app/ShizukuHelper.kt
+@@ -11,7 +11,7 @@ import java.util.concurrent.Executors
+ object ShizukuHelper {
+ 
+     /** Versão do serviço do Shizuku (sobe quando a lista de comandos permitidos muda; o Shizuku troca o serviço antigo). */
+-    const val SERVICE_VERSION = 22
++    const val SERVICE_VERSION = 23
+ 
+     @Volatile
+     var service: IPrivilegedService? = null
+diff --git a/app/src/main/java/com/deskpad/app/TouchpadActivity.kt b/app/src/main/java/com/deskpad/app/TouchpadActivity.kt
+index 7be7867..3dc4bf9 100644
+--- a/app/src/main/java/com/deskpad/app/TouchpadActivity.kt
++++ b/app/src/main/java/com/deskpad/app/TouchpadActivity.kt
+@@ -1133,9 +1133,11 @@ class TouchpadActivity : Activity() {
+                         captureWanted = false
+                         mouseRight = false
+                         releaseMouse()
++                    } else if (bankOn) {
++                        bankPrevCapture = true
+                     } else {
+                         captureWanted = true
+-                        if (hasWindowFocus()) captureMouse(true)
++                        if (!BankGuard.active && hasWindowFocus()) captureMouse(true)
+                     }
+                 }
+             }
+@@ -1627,7 +1629,7 @@ class TouchpadActivity : Activity() {
+                 mousePass = overButtons(e.x, e.y)
+                 if (!mousePass) {
+                     // 1.33: um clique de mouse na tela do celular: o mouse volta para o DeskPad (nunca fica preso)
+-                    if (desktop?.gameMouse == true) desktop?.freeMouseFromGame("clique na tela do celular")
++                    if (desktop?.let { it.gameMouse || it.gameMousePending } == true) desktop?.freeMouseFromGame("clique na tela do celular")
+                     captureWanted = true
+                     captureMouse()
+                 }
+diff --git a/app/src/main/java/com/deskpad/app/Updater.kt b/app/src/main/java/com/deskpad/app/Updater.kt
+index 9862e3a..424323d 100644
+--- a/app/src/main/java/com/deskpad/app/Updater.kt
++++ b/app/src/main/java/com/deskpad/app/Updater.kt
+@@ -42,14 +42,16 @@ object Updater {
+         " > " + LOG + " 2>&1; rm -f " + TMP + "; am start -n com.deskpad.app/.MainActivity' > /dev/null 2>&1 < /dev/null &)"
+     val READ_LOG = listOf("cat", LOG)
+ 
++    class Asset(val apiUrl: String, val webUrl: String, val size: Long, val sha256: String?)
+     class Remote(
+         val version: String,
+         val code: Long,
+         val published: String,
+-        val apiUrl: String,
+-        val webUrl: String,
+-        val size: Long
+-    )
++        val full: Asset,
++        val delta: Asset?
++    ) {
++        val size get() = full.size
++    }
+ 
+     // estado mostrado na página (lido pela interface, escrito pelas tarefas abaixo)
+     @Volatile var busy = false
+@@ -103,10 +105,10 @@ object Updater {
+         set("Procurando atualização…")
+         Thread {
+             try {
+-                val r = fetchRelease(prefs.updToken)
++                val (_, code) = installed(ctx)
++                val r = fetchRelease(prefs.updToken, code)
+                 remote = r
+                 checkedAt = System.currentTimeMillis()
+-                val (_, code) = installed(ctx)
+                 when {
+                     r == null -> {}
+                     r.code in 1..code -> set("Você já tem a versão mais recente (" + r.version + ").")
+@@ -126,7 +128,7 @@ object Updater {
+                 if (r != null) {
+                     val f = apkFile(ctx)
+                     if (f != null && f.isFile && f.length() == r.size && r.size > 0) {
+-                        val e = verify(ctx, f)
++                        val e = verifyTarget(ctx, f, r)
+                         if (e == null) {
+                             ready = true
+                             set("A versão " + r.version + " já foi baixada: toque em Reiniciar e atualizar.")
+@@ -142,62 +144,148 @@ object Updater {
+         }.start()
+     }
+ 
+-    private fun open(url: String, token: String?, accept: String): HttpURLConnection {
+-        val c = URL(url).openConnection() as HttpURLConnection
++    private val downloadHosts = setOf("api.github.com", "github.com", "release-assets.githubusercontent.com",
++        "objects.githubusercontent.com", "github-releases.githubusercontent.com")
++    private val shaPattern = Regex("[0-9a-fA-F]{64}")
++
++    private fun trustedUrl(raw: String): URL {
++        val url = URL(raw)
++        require(url.protocol == "https" && url.userInfo == null && url.port in listOf(-1, 443) &&
++            url.host.lowercase(java.util.Locale.ROOT) in downloadHosts) { "endereço de download do GitHub inválido" }
++        return url
++    }
++
++    private fun open(raw: String, token: String?, accept: String): HttpURLConnection {
++        val url = trustedUrl(raw)
++        val c = url.openConnection() as HttpURLConnection
+         c.connectTimeout = 15000
+         c.readTimeout = 30000
+         c.instanceFollowRedirects = false
+         c.setRequestProperty("Accept", accept)
+         c.setRequestProperty("User-Agent", "DeskPad-Updater")
+-        if (!token.isNullOrBlank()) c.setRequestProperty("Authorization", "Bearer " + token.trim())
++        if (!token.isNullOrBlank() && url.host.equals("api.github.com", true) &&
++            url.path.startsWith("/repos/" + REPO + "/", ignoreCase = true)) {
++            c.setRequestProperty("Authorization", "Bearer " + token.trim())
++        }
+         return c
+     }
+ 
+-    private fun fetchRelease(token: String): Remote? {
++    private fun fetchRelease(token: String, installedCode: Long): Remote? {
+         val c = open("https://api.github.com/repos/" + REPO + "/releases/tags/latest", token, "application/vnd.github+json")
+-        val code = c.responseCode
+-        if (code == 404 || code == 401 || code == 403) {
+-            c.disconnect()
+-            set(
+-                if (token.isBlank()) "O GitHub não mostrou a release (código " + code + "). O repositório do DeskPad é privado: " +
+-                    "coloque um token de acesso abaixo ou deixe o repositório público."
+-                else "O GitHub recusou o token (código " + code + "). Confira se ele ainda vale e se tem acesso de leitura ao repositório.",
+-                true
+-            )
+-            return null
+-        }
+-        if (code !in 200..299) {
++        val body = try {
++            val code = c.responseCode
++            if (code !in 200..299) {
++                set(when {
++                    code == 429 || c.getHeaderField("X-RateLimit-Remaining") == "0" ->
++                        "Limite de consultas ao GitHub. Tente novamente mais tarde."
++                    code == 404 -> "O GitHub não encontrou uma versão publicada. Confira a página de Releases e tente novamente."
++                    code == 401 || code == 403 -> "O GitHub não autorizou a consulta (" + code + "). Confira o acesso ao repositório."
++                    else -> "O GitHub respondeu com o código " + code + ". Tente de novo mais tarde."
++                }, true)
++                return null
++            }
++            c.inputStream.bufferedReader().use { reader ->
++                val b = CharArray(4096)
++                val out = StringBuilder()
++                while (true) {
++                    val n = reader.read(b)
++                    if (n < 0) break
++                    check(out.length + n <= 1024 * 1024) { "resposta de versões grande demais" }
++                    out.append(b, 0, n)
++                }
++                out.toString()
++            }
++        } finally {
+             c.disconnect()
+-            set("O GitHub respondeu com o código " + code + ". Tente de novo mais tarde.", true)
+-            return null
+         }
+-        val body = c.inputStream.bufferedReader().use { it.readText() }
+-        c.disconnect()
+         val j = JSONObject(body)
+         val notes = j.optString("body")
+-        val m = Regex("\\[deskpad-versao ([^ \\]]+) (\\d+)]").find(notes)
++        val m = Regex("""\[deskpad-versao ([^ \]]+) (\d+)]""").find(notes)
+         val assets = j.optJSONArray("assets")
+-        var api = ""
+-        var web = ""
+-        var size = 0L
+-        if (assets != null) for (i in 0 until assets.length()) {
+-            val a = assets.getJSONObject(i)
+-            if (a.optString("name") == "DeskPad.apk") {
+-                api = a.optString("url")
+-                web = a.optString("browser_download_url")
+-                size = a.optLong("size")
++        fun asset(name: String): Asset? {
++            if (assets == null) return null
++            for (i in 0 until assets.length()) {
++                val a = assets.optJSONObject(i) ?: continue
++                if (a.optString("name") != name) continue
++                if (a.optString("state", "uploaded") != "uploaded") continue
++                val size = a.optLong("size")
++                if (size !in 1..ApkDelta.LIMIT) continue
++                val api = a.optString("url")
++                val web = a.optString("browser_download_url")
++                if (api.isBlank() && web.isBlank()) continue
++                val hash = a.optString("digest").removePrefix("sha256:").takeIf { shaPattern.matches(it) }
++                return Asset(api, web, size, hash)
+             }
++            return null
+         }
+-        if (api.isEmpty() && web.isEmpty()) {
+-            set("A release não tem o DeskPad.apk.", true)
++        val full = asset("DeskPad.apk")
++        if (full == null) {
++            set("A release não tem um DeskPad.apk disponível.", true)
+             return null
+         }
++        val code = m?.groupValues?.get(2)?.toLongOrNull() ?: 0L
++        val delta = if (installedCode > 0 && code > installedCode) {
++            asset("DeskPad-from-" + installedCode + ".dpdelta")?.takeIf { it.size * 100 < full.size * 85 }
++        } else null
+         val pub = j.optString("published_at").take(16).replace('T', ' ')
+-        return Remote(m?.groupValues?.get(1) ?: "(data " + pub + ")", m?.groupValues?.get(2)?.toLongOrNull() ?: 0L, pub, api, web, size)
++        return Remote(m?.groupValues?.get(1) ?: "(data " + pub + ")", code, pub, full, delta)
+     }
+ 
+     // ---------- baixar ----------
+ 
++    private fun fetchAsset(asset: Asset, token: String, outFile: File, label: String) {
++        var c = if (token.isNotBlank() && asset.apiUrl.isNotEmpty()) open(asset.apiUrl, token, "application/octet-stream")
++        else open(asset.webUrl, null, "application/octet-stream")
++        try {
++            var hops = 0
++            while (c.responseCode in setOf(301, 302, 303, 307, 308)) {
++                require(hops++ < 6) { "redirecionamentos demais" }
++                val loc = c.getHeaderField("Location") ?: kotlin.error("redirecionamento sem destino")
++                val dest = URL(c.url, loc).toString()
++                c.disconnect()
++                c = open(dest, null, "application/octet-stream") // nunca encaminha o token
++            }
++            check(c.responseCode in 200..299) { "o download respondeu com o código " + c.responseCode }
++            val declared = c.contentLengthLong
++            require(declared <= 0L || declared == asset.size) { "tamanho informado pelo servidor não confere" }
++            var got = 0L
++            c.inputStream.use { inp ->
++                outFile.outputStream().buffered().use { out ->
++                    val buf = ByteArray(64 * 1024)
++                    while (true) {
++                        val n = inp.read(buf)
++                        if (n < 0) break
++                        require(n.toLong() <= asset.size - got) { "arquivo maior que o publicado" }
++                        out.write(buf, 0, n)
++                        got += n
++                        progress = (got.toFloat() / asset.size).coerceIn(0f, 1f)
++                        status = label + " " + (got / 1048576) + " de " + (asset.size / 1048576) + " MB"
++                        changed(false)
++                    }
++                }
++            }
++            require(got == asset.size) { "arquivo incompleto" }
++            require(asset.sha256 == null || asset.sha256.equals(ApkDelta.digestHex(outFile), ignoreCase = true)) {
++                "SHA-256 do download não confere"
++            }
++        } finally {
++            c.disconnect()
++        }
++    }
++
++    private fun verifyTarget(ctx: Context, f: File, r: Remote, checkDigest: Boolean = true): String? {
++        if (f.length() != r.full.size) return "O tamanho do APK não confere."
++        if (checkDigest && r.full.sha256 != null &&
++            !r.full.sha256.equals(ApkDelta.digestHex(f), ignoreCase = true)) return "O SHA-256 do APK não confere."
++        val e = verify(ctx, f)
++        if (e != null) return e
++        if (r.code > 0L) {
++            val info = ctx.packageManager.getPackageArchiveInfo(f.absolutePath, 0) ?: return "APK inválido."
++            if (versionCode(info) != r.code) return "O APK não é a versão publicada."
++        }
++        return null
++    }
++
+     fun download(ctx: Context, prefs: DeskPrefs) {
+         val r = remote ?: return
+         if (busy) return
+@@ -211,56 +299,49 @@ object Updater {
+         progress = 0f
+         set("Baixando DeskPad " + r.version + "…")
+         Thread {
+-            val part = File(f.parentFile, "DeskPad.apk.part")
++            val part = File(f.parentFile, "DeskPad.part.apk")
++            val patch = File(f.parentFile, "DeskPad.dpdelta.part")
+             try {
+                 val token = prefs.updToken
+-                var c = if (token.isNotBlank() && r.apiUrl.isNotEmpty()) open(r.apiUrl, token, "application/octet-stream")
+-                else open(r.webUrl, null, "application/octet-stream")
+-                var hops = 0
+-                while (c.responseCode in 301..308 && hops < 6) {
+-                    val loc = c.getHeaderField("Location") ?: break
+-                    c.disconnect()
+-                    // o endereço do redirecionamento já vem assinado; o token não vai junto
+-                    c = open(URL(c.url, loc).toString(), null, "application/octet-stream")
+-                    hops++
+-                }
+-                if (c.responseCode !in 200..299) throw RuntimeException("o download respondeu com o código " + c.responseCode)
+-                val total = if (c.contentLengthLong > 0) c.contentLengthLong else r.size
+-                var got = 0L
+-                c.inputStream.use { inp ->
+-                    part.outputStream().use { out ->
+-                        val buf = ByteArray(64 * 1024)
+-                        while (true) {
+-                            val n = inp.read(buf)
+-                            if (n < 0) break
+-                            out.write(buf, 0, n)
+-                            got += n
+-                            if (total > 0) {
+-                                progress = (got.toFloat() / total).coerceIn(0f, 1f)
+-                                status = "Baixando DeskPad " + r.version + "… " + (got / 1048576) + " de " + (total / 1048576) + " MB"
+-                                changed(false)
+-                            }
+-                        }
++                var incremental = false
++                val delta = r.delta
++                // A release distribui APK único; não aplicar delta a instalações divididas.
++                if (delta != null && ctx.applicationInfo.splitSourceDirs.isNullOrEmpty()) {
++                    try {
++                        set("Baixando apenas as mudanças do DeskPad " + r.version + "…")
++                        fetchAsset(delta, token, patch, "Baixando as mudanças…")
++                        progress = -1f
++                        set("Reconstruindo e conferindo o APK…")
++                        val base = File(ctx.applicationInfo.sourceDir)
++                        ApkDelta.rebuild(base, patch, part, r.full.size, r.full.sha256)
++                        verifyTarget(ctx, part, r, checkDigest = false)?.let { kotlin.error(it) }
++                        incremental = true
++                    } catch (e: Exception) {
++                        Diag.log("atualização", "Delta não aplicável: " + e.javaClass.simpleName + "; usando APK completo")
++                        part.delete()
++                        progress = 0f
++                        set("A atualização parcial não se aplica. Baixando o APK completo…")
++                    } finally {
++                        patch.delete()
+                     }
+                 }
+-                c.disconnect()
+-                if (r.size > 0 && got != r.size) throw RuntimeException("o arquivo veio incompleto (" + got + " de " + r.size + " bytes)")
+-                f.delete()
+-                if (!part.renameTo(f)) throw RuntimeException("não deu para salvar o arquivo")
+-                val e = verify(ctx, f)
+-                progress = -1f
+-                if (e != null) {
+-                    set(e, true)
+-                } else {
+-                    ready = true
+-                    Diag.log("atualização", "DeskPad " + r.version + " baixado e conferido (" + (got / 1048576) + " MB)")
+-                    set("Pronto! Toque em Reiniciar e atualizar para concluir.")
++                if (!incremental) {
++                    fetchAsset(r.full, token, part, "Baixando DeskPad " + r.version + "…")
++                    verifyTarget(ctx, part, r, checkDigest = false)?.let { kotlin.error(it) }
+                 }
+-            } catch (t: Throwable) {
++                if (!part.renameTo(f)) throw IllegalStateException("não deu para salvar o arquivo")
++                progress = -1f
++                ready = true
++                val got = if (incremental && delta != null) delta.size else r.full.size
++                Diag.log("atualização", "DeskPad " + r.version + " conferido (" + got + " bytes baixados" +
++                    (if (incremental) "; delta)" else "; APK completo)"))
++                set(if (incremental) "Só as mudanças foram baixadas. Toque em Reiniciar e atualizar."
++                    else "Pronto! Toque em Reiniciar e atualizar para concluir.")
++            } catch (e: Exception) {
+                 part.delete()
+                 progress = -1f
+-                Diag.log("atualização", "Download falhou: " + t.message)
+-                set("O download falhou: " + (t.message ?: t.javaClass.simpleName), true)
++                Diag.log("atualização", "Download falhou: " + e.javaClass.simpleName)
++                set("O download falhou: " + (e.message ?: e.javaClass.simpleName), true)
+             } finally {
+                 busy = false
+                 changed()
+@@ -270,21 +351,25 @@ object Updater {
+ 
+     // ---------- conferir ----------
+ 
++    @Suppress("DEPRECATION")
+     private fun certs(pi: PackageInfo?): Set<String> {
+-        if (pi == null || Build.VERSION.SDK_INT < 28) return emptySet()
+-        val si = pi.signingInfo ?: return emptySet()
+-        val sigs = if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
++        val sigs = if (Build.VERSION.SDK_INT >= 28) pi?.signingInfo?.apkContentsSigners else pi?.signatures
+         val md = MessageDigest.getInstance("SHA-256")
+         return sigs.orEmpty().map { s -> md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) } }.toSet()
+     }
+ 
++    @Suppress("DEPRECATION")
++    private fun versionCode(pi: PackageInfo): Long =
++        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
++
+     /** Confere o APK baixado. Devolve o motivo de recusa, ou null se pode instalar. */
+     fun verify(ctx: Context, f: File): String? {
+         val pm = ctx.packageManager
+-        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0
++        @Suppress("DEPRECATION")
++        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+         val arc = pm.getPackageArchiveInfo(f.absolutePath, flags) ?: return "O arquivo baixado não é um APK válido."
+         if (arc.packageName != ctx.packageName) return "O arquivo baixado é de outro app (" + arc.packageName + ")."
+-        val newCode = if (Build.VERSION.SDK_INT >= 28) arc.longVersionCode else arc.versionCode.toLong()
++        val newCode = versionCode(arc)
+         val (curName, curCode) = installed(ctx)
+         if (newCode <= curCode) return "O arquivo baixado é a versão " + (arc.versionName ?: "?") + ", que não é mais nova que a instalada (" + curName + ")."
+         val mine = certs(try {
+@@ -293,7 +378,8 @@ object Updater {
+             null
+         })
+         val theirs = certs(arc)
+-        if (mine.isNotEmpty() && theirs.isNotEmpty() && mine.intersect(theirs).isEmpty()) {
++        if (mine.isEmpty() || theirs.isEmpty()) return "Não foi possível conferir a assinatura do APK."
++        if (mine != theirs) {
+             return "A versão nova foi assinada com outra chave: o Android não instala por cima. Faça o backup, desinstale o DeskPad " +
+                 "e instale o APK pelo GitHub uma última vez; depois disso as próximas atualizações instalam por aqui."
+         }
+@@ -304,6 +390,7 @@ object Updater {
+ 
+     /** Instala o APK baixado (o DeskPad fecha e abre de novo). Devolve false se não começou. */
+     fun install(ctx: Context, prefs: DeskPrefs): Boolean {
++        if (busy) return false
+         val f = apkFile(ctx)
+         if (f == null || !f.isFile) {
+             set("Baixe a atualização primeiro.", true)
+@@ -427,7 +514,7 @@ object Updater {
+             val d = ctx.getExternalFilesDir("update") ?: return
+             val now = System.currentTimeMillis()
+             d.listFiles()?.forEach { f ->
+-                if (f.name.endsWith(".part") && now - f.lastModified() > 3_600_000L) {
++                if ((f.name.endsWith(".part") || f.name == "DeskPad.part.apk") && now - f.lastModified() > 3_600_000L) {
+                     f.delete()
+                     Diag.log("atualização", "Apaguei um download incompleto: " + f.name)
+                 }
+@@ -436,7 +523,7 @@ object Updater {
+             if (apk.isFile) {
+                 val info = ctx.packageManager.getPackageArchiveInfo(apk.absolutePath, 0)
+                 val inst = installed(ctx).second
+-                if (info == null || info.longVersionCode <= inst) {
++                if (info == null || versionCode(info) <= inst) {
+                     apk.delete()
+                     Diag.log("atualização", "Apaguei o APK baixado que já não era mais novo que o instalado")
+                 }
+diff --git a/app/src/test/java/com/deskpad/app/ApkDeltaTest.kt b/app/src/test/java/com/deskpad/app/ApkDeltaTest.kt
+new file mode 100644
+index 0000000..2cb8240
+--- /dev/null
++++ b/app/src/test/java/com/deskpad/app/ApkDeltaTest.kt
+@@ -0,0 +1,96 @@
++package com.deskpad.app
++
++import java.io.DataOutputStream
++import java.io.File
++import java.security.MessageDigest
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++
++class ApkDeltaTest {
++    @get:Rule val temp = TemporaryFolder()
++
++    private val old = "original binary data".toByteArray()
++    private val prefix = "APK!".toByteArray()
++    private val suffix = "!signing block".toByteArray()
++    private val target = prefix + old.copyOfRange(3, 11) + suffix
++
++    private fun hash(input: ByteArray) = MessageDigest.getInstance("SHA-256").digest(input)
++    private fun DataOutputStream.addLiteral(bytes: ByteArray) {
++        writeByte(0); writeInt(bytes.size); write(bytes)
++    }
++
++    private fun fixture(copyPosition: Long = 3L): Pair<File, File> {
++        val base = temp.newFile().apply { writeBytes(old) }
++        val patch = temp.newFile()
++        DataOutputStream(patch.outputStream()).use {
++            it.writeBytes("DPAPK01\n")
++            it.write(hash(old))
++            it.write(hash(target))
++            it.writeLong(old.size.toLong())
++            it.writeLong(target.size.toLong())
++            it.writeInt(3)
++            it.addLiteral(prefix)
++            it.writeByte(1); it.writeInt(8); it.writeLong(copyPosition)
++            it.addLiteral(suffix)
++        }
++        return base to patch
++    }
++
++    @Test fun rebuildsByteExactCopyAndLiteral() {
++        val (base, patch) = fixture()
++        val out = File(temp.root, "out.apk")
++        val gold = temp.newFile().apply { writeBytes(target) }
++        ApkDelta.rebuild(base, patch, out, target.size.toLong(), ApkDelta.digestHex(gold))
++        assertArrayEquals(target, out.readBytes())
++    }
++
++    @Test fun refusesWrongBaseEvenAtSameSize() {
++        val (base, patch) = fixture()
++        base.writeBytes(old.map { (it + 1).toByte() }.toByteArray())
++        val out = File(temp.root, "out.apk")
++        assertThrows(IllegalArgumentException::class.java) {
++            ApkDelta.rebuild(base, patch, out, target.size.toLong(), null)
++        }
++        assertFalse(out.exists())
++    }
++
++    @Test fun rejectsOutOfBoundsCopyAndDeletesPartialFile() {
++        val (base, patch) = fixture(Long.MAX_VALUE)
++        val out = File(temp.root, "out.apk")
++        assertThrows(IllegalArgumentException::class.java) {
++            ApkDelta.rebuild(base, patch, out, target.size.toLong(), null)
++        }
++        assertFalse(out.exists())
++    }
++
++    @Test fun rejectsExtraBytesAndCorruptLiteral() {
++        val (base, patch) = fixture()
++        val good = patch.readBytes()
++        val out = File(temp.root, "out.apk")
++        patch.appendBytes(byteArrayOf(0))
++        assertThrows(IllegalArgumentException::class.java) {
++            ApkDelta.rebuild(base, patch, out, target.size.toLong(), null)
++        }
++        assertFalse(out.exists())
++        patch.writeBytes(good.also { it[it.lastIndex] = 0 })
++        assertThrows(IllegalArgumentException::class.java) {
++            ApkDelta.rebuild(base, patch, out, target.size.toLong(), null)
++        }
++        assertFalse(out.exists())
++    }
++
++    @Test fun requiresPublishedTargetHashWhenProvided() {
++        val (base, patch) = fixture()
++        val out = File(temp.root, "out.apk")
++        assertThrows(IllegalArgumentException::class.java) {
++            ApkDelta.rebuild(base, patch, out, target.size.toLong(), "0".repeat(64))
++        }
++        assertFalse(out.exists())
++        assertTrue(base.isFile)
++    }
++}
+diff --git a/app/src/test/java/com/deskpad/app/BackupTest.kt b/app/src/test/java/com/deskpad/app/BackupTest.kt
+new file mode 100644
+index 0000000..4fd7454
+--- /dev/null
++++ b/app/src/test/java/com/deskpad/app/BackupTest.kt
+@@ -0,0 +1,107 @@
++package com.deskpad.app
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.net.Uri
++import androidx.test.core.app.ApplicationProvider
++import org.json.JSONArray
++import org.json.JSONObject
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++import org.robolectric.annotation.GraphicsMode
++import java.io.File
++import java.util.zip.ZipEntry
++import java.util.zip.ZipFile
++import java.util.zip.ZipOutputStream
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [34])
++@GraphicsMode(GraphicsMode.Mode.NATIVE)
++class BackupTest {
++    private val ctx = ApplicationProvider.getApplicationContext<Context>()
++    private fun prefs(name: String) = ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
++    private fun desktop() = prefs("deskpad_desktop")
++    private fun temp() = File.createTempFile("test-backup-", ".zip", ctx.cacheDir)
++    private fun row(k: String, t: String, v: Any) = JSONObject().put("k", k).put("t", t).put("v", v)
++    private fun root(format: Int, prefs: JSONObject) = JSONObject().put("app", "DeskPad").put("format", format).put("prefs", prefs)
++
++    private fun archive(root: JSONObject, vararg files: Pair<String, ByteArray>): File {
++        val f = temp()
++        ZipOutputStream(f.outputStream()).use { z ->
++            for ((name, bytes) in listOf("deskpad-backup.json" to root.toString().toByteArray()) + files.toList()) {
++                z.putNextEntry(ZipEntry(name))
++                z.write(bytes)
++                z.closeEntry()
++            }
++        }
++        return f
++    }
++
++    @Test fun roundTripIncludesLibraryPlaytimeAndArtworkButExcludesSecrets() {
++        val artwork = File(ctx.filesDir, "library/icon_lib_game.img")
++        artwork.parentFile!!.mkdirs()
++        val b = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
++        artwork.outputStream().use { assertTrue(b.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++        val art = artwork.readBytes()
++        val library = prefs("deskpad_library")
++        library.edit().putString("items", JSONArray().put(JSONObject().put("url", "https://example.com/game"))
++            .put(JSONObject().put("url", "https://example.com/other?token=private")).toString()).commit()
++        prefs("deskpad_libart").edit().putBoolean("wallAlways", true).commit()
++        prefs("deskpad_playtime").edit().putString("data", """{"game":10}""").commit()
++        desktop().edit().putInt("barColor", 77).putString("updToken", "hidden").commit()
++        prefs("deskpad_steam").edit().putString("login", "hidden").commit()
++        val backup = temp()
++        assertNull(Backup.export(ctx, Uri.fromFile(backup)))
++        ZipFile(backup).use { z ->
++            val json = z.getInputStream(z.getEntry("deskpad-backup.json")).reader().use { it.readText() }
++            assertFalse(json.contains("updToken"))
++            assertFalse(json.contains("deskpad_steam"))
++            assertFalse(json.contains("token=private"))
++            assertNotNull(z.getEntry("files/library/icon_lib_game.img"))
++        }
++        for (p in listOf("deskpad_library", "deskpad_libart", "deskpad_playtime")) prefs(p).edit().clear().commit()
++        desktop().edit().putInt("barColor", 11).putString("updToken", "current").commit()
++        artwork.delete()
++        assertNull(Backup.import(ctx, Uri.fromFile(backup)))
++        assertEquals(77, desktop().getInt("barColor", 0))
++        assertEquals("current", desktop().getString("updToken", ""))
++        assertTrue(prefs("deskpad_libart").getBoolean("wallAlways", false))
++        assertEquals("""{"game":10}""", prefs("deskpad_playtime").getString("data", ""))
++        assertEquals(1, JSONArray(library.getString("items", "[]")).length())
++        assertArrayEquals(art, artwork.readBytes())
++    }
++
++    @Test fun legacyArchiveRetainsNewDataAndIgnoresInjectedSensitiveKey() {
++        desktop().edit().putString("updToken", "current").commit()
++        prefs("deskpad_playtime").edit().putString("data", """{"game":50}""").commit()
++        val body = JSONObject().put("deskpad_desktop", JSONArray()
++            .put(row("updToken", "s", "not-for-restore")).put(row("barColor", "i", 33)))
++        assertNull(Backup.import(ctx, Uri.fromFile(archive(root(1, body)))))
++        assertEquals(33, desktop().getInt("barColor", 0))
++        assertEquals("current", desktop().getString("updToken", ""))
++        assertEquals("""{"game":50}""", prefs("deskpad_playtime").getString("data", ""))
++    }
++
++    @Test fun invalidArchiveNeverPartiallyRestores() {
++        desktop().edit().putInt("barColor", 11).commit()
++        val body = JSONObject().put("deskpad_desktop", JSONArray().put(row("barColor", "i", 33)))
++        val images = arrayOf("files/library/avatar.img" to "not image".toByteArray())
++        assertNotNull(Backup.import(ctx, Uri.fromFile(archive(root(2, body), *images))))
++        assertNotNull(Backup.import(ctx, Uri.fromFile(archive(root(2, body), "files/../unexpected" to byteArrayOf(1)))))
++        assertNotNull(Backup.import(ctx, Uri.fromFile(archive(root(99, body)))))
++        assertEquals(11, desktop().getInt("barColor", 0))
++    }
++
++    @Test fun rejectsOversizeUncompressedMetadata() {
++        desktop().edit().putInt("barColor", 11).commit()
++        val body = JSONObject().put("deskpad_desktop", JSONArray()
++            .put(row("barColor", "i", 35)).put(row("note", "s", "x".repeat(4 * 1024 * 1024))))
++        val source = archive(root(2, body))
++        assertTrue(source.length() < 64 * 1024)
++        assertNotNull(Backup.import(ctx, Uri.fromFile(source)))
++        assertEquals(11, desktop().getInt("barColor", 0))
++    }
++}
+diff --git a/app/src/test/java/com/deskpad/app/GameMouseFocusTest.kt b/app/src/test/java/com/deskpad/app/GameMouseFocusTest.kt
+new file mode 100644
+index 0000000..a922eb3
+--- /dev/null
++++ b/app/src/test/java/com/deskpad/app/GameMouseFocusTest.kt
+@@ -0,0 +1,48 @@
++package com.deskpad.app
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class GameMouseFocusTest {
++    private val target = "com.projetonova.game.teste"
++
++    private fun snapshot(top: Int, targetWindow: String) = """
++        WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
++          Display: mDisplayId=0
++            mCurrentFocus=Window{dc9c a u0 com.deskpad.app/.TouchpadActivity}
++          Display: mDisplayId=4 (organized)
++            mCurrentFocus=$targetWindow
++            mFocusedApp=ActivityRecord{abc u0 $target/.GodotApp t25}
++        WINDOW MANAGER WINDOWS (dumpsys window windows)
++          mTopFocusedDisplayId=$top
++    """.trimIndent()
++
++    @Test fun topDisplayAndWindowMustBothMatch() {
++        val w = "Window{fe2 u0 $target/.GodotApp}"
++        assertEquals(GameMouseFocus.CONFIRMED, GameMouseFocus.read(snapshot(4, w), 4, target))
++        assertEquals(GameMouseFocus.WINDOW_ONLY, GameMouseFocus.read(snapshot(0, w), 4, target))
++    }
++
++    @Test fun neverUsesActivityTopForUnfocusedOrOverlayWindow() {
++        assertEquals(GameMouseFocus.UNKNOWN, GameMouseFocus.read(snapshot(4, "null"), 4, target))
++        assertEquals(GameMouseFocus.OTHER_WINDOW,
++            GameMouseFocus.read(snapshot(4, "Window{fe2 u0 com.android.systemui/.Overlay}"), 4, target))
++    }
++
++    @Test fun failsClosedForMissingGlobalFocusOrAmbiguousOutput() {
++        val proper = snapshot(4, "Window{fe2 u10 $target/.GodotApp}")
++        assertEquals(GameMouseFocus.UNKNOWN, GameMouseFocus.read(proper.replace("mTopFocusedDisplayId=4", ""), 4, target))
++        assertEquals(GameMouseFocus.UNKNOWN, GameMouseFocus.read("mTopFocusedDisplayId=0\n$proper", 4, target))
++        assertEquals(GameMouseFocus.UNKNOWN, GameMouseFocus.read("$proper\nDUMP TIMEOUT", 4, target))
++        assertEquals(GameMouseFocus.UNKNOWN, GameMouseFocus.read(proper, 0, "com.deskpad.app"))
++    }
++
++    @Test fun preservesPackageBoundaryAndLegacyHeader() {
++        val prefixOnly = snapshot(4, "Window{fe2 u0 $target.extra/.GodotApp}")
++        assertEquals(GameMouseFocus.OTHER_WINDOW, GameMouseFocus.read(prefixOnly, 4, target))
++        val alternate = snapshot(4, "Window{fe2 u0 $target/.GodotApp}")
++            .replace("mTopFocusedDisplayId", "mFocusedDisplayId")
++            .replace("Display: mDisplayId=", "Display #")
++        assertEquals(GameMouseFocus.CONFIRMED, GameMouseFocus.read(alternate, 4, target))
++    }
++}
+diff --git a/docs/DESKPAD_1_77.md b/docs/DESKPAD_1_77.md
+new file mode 100644
+index 0000000..f640477
+--- /dev/null
++++ b/docs/DESKPAD_1_77.md
+@@ -0,0 +1,18 @@
++# DeskPad 1.77, candidato de atualização
++
++Escopo: atualização, backup e entrega do mouse ao jogo. O código do Gamer Bridge, a Biblioteca, o Nexus e os demais controles não foram redesenhados. A branch de validação não substitui a release estável.
++
++## Atualização
++- A 1.76 precisa receber o APK completo uma última vez para adquirir o novo atualizador.
++- Nas seguintes, o app procura `DeskPad-from-<versionCode>.dpdelta` da versão instalada. Reconstrói o APK assinado, confere integridade, package, código e certificado; o instalador não recebe arquivos que falhem nessas verificações.
++- Builds sem delta compatível ou com delta falho continuam oferecendo APK completo. O CI só mantém o delta se for significativamente menor.
++- O Gamer Bridge permanece como APK separado. O CI verifica que os dois têm o mesmo certificado e que ele é o da edição estável já publicada; não publique um par com uma chave nova por engano.
++
++## Backup
++- O formato 2 inclui preferências, itens da Biblioteca, capas/fundos personalizados e histórico de jogo. Backups v1 continuam aceitos.
++- Dados que o ZIP não traz são mantidos. Senhas, chaves, sessões de conta, memória/conversas do Nexus, mídia e jogos baixados não são exportados. O ZIP não é criptografado; guarde-o em local privado.
++- Salve um novo backup antes de testar uma reinstalação. Reabra o DeskPad após importar, para recarregar as configurações em memória.
++
++## Mouse
++- A troca deixa de confirmar sucesso antes de conferir a janela/display em foco. Não confunde foco com captura do mouse pelo jogo. Falha/timeout devolve o cursor ao DeskPad.
++- Teste físico pendente: NOVA e um jogo no executor de PC, no monitor HDMI do RedMagic, alternando Win+M, mira sem clique, menus, Win+D e retorno. Não use apps bancários para testar o mecanismo de foco.
+diff --git a/tools/apk_delta.py b/tools/apk_delta.py
+new file mode 100644
+index 0000000..40cd590
+--- /dev/null
++++ b/tools/apk_delta.py
+@@ -0,0 +1,114 @@
++#!/usr/bin/env python3
++"""DeskPad APK updates: copy identical ZIP payload byte ranges, send the rest.
++
++APK bytes are never repacked: alignment, signed regions and ZIP records
++are rebuilt exactly. File format is specified alongside DeskPad ApkDelta.kt.
++No dependencies beyond Python's standard library.
++"""
++import argparse
++import hashlib
++import mmap
++import os
++from pathlib import Path
++import struct
++import tempfile
++import zipfile
++
++MAGIC = b"DPAPK01\n"
++LIMIT = 512 * 1024 * 1024
++MAX_OPS = 100_000
++MIN_RANGE = 256
++HEADER = struct.Struct(">8s32s32sQQI")
++LOCAL_HEADER = struct.Struct("<4s22xHH")
++
++
++def members(path: Path, data: mmap.mmap):
++    with zipfile.ZipFile(path) as z:
++        result = {}
++        for entry in z.infolist():
++            if entry.compress_size < MIN_RANGE or entry.header_offset < 0:
++                continue
++            offset = entry.header_offset
++            sig, name_len, extra_len = LOCAL_HEADER.unpack_from(data, offset)
++            start = offset + LOCAL_HEADER.size + name_len + extra_len
++            end = start + entry.compress_size
++            if sig != b"PK\x03\x04" or end > z.start_dir:
++                raise ValueError("invalid ZIP local member")
++            if entry.filename in result:
++                raise ValueError("duplicate ZIP member")
++            result[entry.filename] = (start, entry.compress_size)
++        return result
++
++
++def plan(old, new, source_map, target_map):
++    ranges = []
++    for name, (new_from, size) in target_map.items():
++        old_from, old_size = source_map.get(name, (-1, -1))
++        if size == old_size and all(
++            old[old_from + p:old_from + min(p + 1024 * 1024, size)] ==
++            new[new_from + p:new_from + min(p + 1024 * 1024, size)]
++            for p in range(0, size, 1024 * 1024)
++        ):
++            ranges.append((new_from, old_from, size))
++    cursor = 0
++    ops = []
++    for new_from, old_from, size in sorted(ranges):
++        if new_from < cursor:
++            raise ValueError("overlapping ZIP payload")
++        if new_from > cursor:
++            ops.append((0, cursor, new_from - cursor))
++        ops.append((1, old_from, size))
++        cursor = new_from + size
++    if cursor < len(new):
++        ops.append((0, cursor, len(new) - cursor))
++    return ops
++
++
++def generate(old_path, new_path, output):
++    old_path, new_path, output = map(Path, (old_path, new_path, output))
++    if output.resolve() in (old_path.resolve(), new_path.resolve()):
++        raise ValueError("use an output path different from the APK files")
++    output.unlink(missing_ok=True)
++    if not 0 < old_path.stat().st_size <= LIMIT or not 0 < new_path.stat().st_size <= LIMIT:
++        raise ValueError("APK size exceeds supported bounds")
++    with (
++        old_path.open("rb") as src, new_path.open("rb") as dst,
++        mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as old,
++        mmap.mmap(dst.fileno(), 0, access=mmap.ACCESS_READ) as new,
++    ):
++        ops = plan(old, new, members(old_path, old), members(new_path, new))
++        estimated = HEADER.size + sum(5 + (8 if mode == 1 else n) for mode, _, n in ops)
++        if len(ops) > MAX_OPS or estimated * 100 >= len(new) * 85:
++            print(f"No useful delta: {estimated} bytes vs {len(new)} full.")
++            return False
++        output.parent.mkdir(parents=True, exist_ok=True)
++        tmp = None
++        try:
++            with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as f:
++                tmp = Path(f.name)
++                f.write(HEADER.pack(MAGIC, hashlib.sha256(old).digest(), hashlib.sha256(new).digest(),
++                                    len(old), len(new), len(ops)))
++                for mode, offset, count in ops:
++                    f.write(struct.pack(">BI", mode, count))
++                    if mode == 1:
++                        f.write(struct.pack(">Q", offset))
++                    else:
++                        for start in range(offset, offset + count, 1024 * 1024):
++                            f.write(new[start:min(offset + count, start + 1024 * 1024)])
++            os.replace(tmp, output)
++        finally:
++            if tmp is not None:
++                tmp.unlink(missing_ok=True)
++    print(f"Created {output}: {estimated} bytes vs {new_path.stat().st_size} full.")
++    return True
++
++
++if __name__ == "__main__":
++    cli = argparse.ArgumentParser(description=__doc__)
++    sub = cli.add_subparsers(dest="command", required=True)
++    make = sub.add_parser("make")
++    make.add_argument("old_apk")
++    make.add_argument("new_apk")
++    make.add_argument("output")
++    a = cli.parse_args()
++    generate(a.old_apk, a.new_apk, a.output)
+diff --git a/tools/test_apk_delta.py b/tools/test_apk_delta.py
+new file mode 100644
+index 0000000..b11cdd2
+--- /dev/null
++++ b/tools/test_apk_delta.py
+@@ -0,0 +1,66 @@
++"""Deterministic smoke cases for the producer: python3 tools/test_apk_delta.py."""
++import hashlib
++from pathlib import Path
++import random
++import struct
++import tempfile
++import unittest
++from zipfile import ZIP_DEFLATED, ZipFile
++
++from apk_delta import generate, HEADER, MAGIC
++
++
++def create_apk(p, stable, change, order_reversed):
++    files = [("same.dat", stable), ("change.dat", change)]
++    with ZipFile(p, "w", ZIP_DEFLATED) as z:
++        for name, data in reversed(files) if order_reversed else files:
++            z.writestr(name, data)
++
++
++class ProducerTest(unittest.TestCase):
++    def test_rebuilds_even_when_members_moved(self):
++        common = random.Random(187).randbytes(1024 * 1024)
++        with tempfile.TemporaryDirectory() as tmp:
++            d = Path(tmp)
++            a, b, out = [d / x for x in ("a.apk", "b.apk", "patched.dpdelta")]
++            create_apk(a, common, b"First", False)
++            create_apk(b, common, b"Second", True)
++            self.assertTrue(generate(a, b, out))
++            patch, source, target = out.read_bytes(), a.read_bytes(), b.read_bytes()
++            magic, sha_a, sha_b, size_a, size_b, count = HEADER.unpack_from(patch)
++            self.assertEqual(magic, MAGIC)
++            self.assertEqual((size_a, size_b), (len(source), len(target)))
++            self.assertEqual(sha_a, hashlib.sha256(source).digest())
++            self.assertEqual(sha_b, hashlib.sha256(target).digest())
++            off, rebuilt = HEADER.size, bytearray()
++            for _ in range(count):
++                mode, length = struct.unpack_from(">BI", patch, off)
++                off += 5
++                if mode == 0:
++                    rebuilt += patch[off:off + length]
++                    off += length
++                elif mode == 1:
++                    start, = struct.unpack_from(">Q", patch, off)
++                    off += 8
++                    rebuilt += source[start:start + length]
++                else:
++                    self.fail(f"invalid mode: {mode}")
++            self.assertEqual(off, len(patch))
++            self.assertEqual(rebuilt, target)
++            self.assertLess(len(patch), 2000)
++
++    def test_skips_unhelpful_patch_and_cleans_stale_output(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            d = Path(tmp)
++            a, b, out = [d / x for x in ("a.apk", "b.apk", "stale.dpdelta")]
++            create_apk(a, random.Random(1).randbytes(32768), b"First", False)
++            create_apk(b, random.Random(2).randbytes(32768), b"Second", True)
++            out.write_text("stale")
++            self.assertFalse(generate(a, b, out))
++            self.assertFalse(out.exists())
++            self.assertTrue(a.is_file())
++            self.assertTrue(b.is_file())
++
++
++if __name__ == "__main__":
++    unittest.main()
